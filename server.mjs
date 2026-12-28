@@ -39,6 +39,7 @@ const PUBLIC_FILES = new Map([
   ['/extractor.js', { file: 'extractor.js', type: 'text/javascript; charset=utf-8' }],
   ['/ai.js', { file: 'ai.js', type: 'text/javascript; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
+  ['/sakura-click.js', { file: 'sakura-click.js', type: 'text/javascript; charset=utf-8' }],
   ['/favicon.svg', { file: 'favicon.svg', type: 'image/svg+xml' }],
   ['/elysia-hero.webp', { file: 'elysia-hero.webp', type: 'image/webp' }],
   ['/favicon.ico', { file: 'favicon.ico', type: 'image/x-icon' }],
