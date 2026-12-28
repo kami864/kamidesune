@@ -9,7 +9,7 @@
   const AI = globalThis.TilianAI;
   const Extractor = globalThis.TilianExtractor;
 
-  const APP_VERSION = '1.2.0';
+  const APP_VERSION = '1.3.0';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const TYPE_ORDER = ['single', 'judge', 'fill'];
@@ -41,6 +41,18 @@
     easy: { label: '简单', hint: '概念记忆与直接应用' },
     medium: { label: '中等', hint: '理解辨析与简单综合' },
     hard: { label: '困难', hint: '综合应用与推理' },
+  };
+
+  const KNOWLEDGE_IMPORTANCE_META = {
+    high: { label: '核心', hint: '优先掌握' },
+    medium: { label: '重要', hint: '需要理解' },
+    low: { label: '了解', hint: '拓展认识' },
+  };
+
+  const WEAK_LEVEL_META = {
+    high: { label: '急需巩固', hint: '错误最集中' },
+    medium: { label: '需要加强', hint: '仍有提升空间' },
+    low: { label: '继续巩固', hint: '保持手感' },
   };
 
   const PROVIDERS = {
@@ -121,6 +133,7 @@
     genAbort: null,
     genTimer: null,
     genProgressText: '',
+    aiAnalysisBusy: new Set(),
     fileExtractTimer: null,
     generating: false,
     confirmAction: null,
@@ -521,6 +534,28 @@
     return { id, type, stem, answer: answers, explanation };
   }
 
+  function sanitizeKnowledgeAnalysis(raw, fallbackCourse = '') {
+    const normalized = AI.normalizeKnowledgeAnalysis(raw, fallbackCourse);
+    if (!normalized) return null;
+    return {
+      ...normalized,
+      generatedAt: validIso(raw.generatedAt) || new Date().toISOString(),
+    };
+  }
+
+  function sanitizeWeakAnalysis(raw) {
+    const normalized = AI.normalizeWeakAnalysis(raw);
+    if (!normalized) return null;
+    const attemptCount = Number(raw.attemptCount);
+    const answerCount = Number(raw.answerCount);
+    return {
+      ...normalized,
+      attemptCount: Number.isFinite(attemptCount) && attemptCount > 0 ? Math.floor(attemptCount) : 0,
+      ...(Number.isFinite(answerCount) && answerCount > 0 ? { answerCount: Math.floor(answerCount) } : {}),
+      generatedAt: validIso(raw.generatedAt) || new Date().toISOString(),
+    };
+  }
+
   function sanitizeBank(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 100) : '';
@@ -538,15 +573,20 @@
     }
     if (!questions.length) return null;
     const now = new Date().toISOString();
+    const subject = typeof raw.subject === 'string' && raw.subject.trim() ? raw.subject.trim().slice(0, 60) : KIND_META[kind].label;
+    const safeKnowledge = sanitizeKnowledgeAnalysis(raw.knowledgeAnalysis, subject);
+    const safeWeak = sanitizeWeakAnalysis(raw.weakAnalysis);
     return {
       id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uid('bank'),
       title,
-      subject: typeof raw.subject === 'string' && raw.subject.trim() ? raw.subject.trim().slice(0, 60) : KIND_META[kind].label,
+      subject,
       description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 300) : '',
       kind,
       createdAt: validIso(raw.createdAt) || now,
       updatedAt: validIso(raw.updatedAt) || validIso(raw.createdAt) || now,
       questions,
+      ...(safeKnowledge ? { knowledgeAnalysis: safeKnowledge } : {}),
+      ...(safeWeak ? { weakAnalysis: safeWeak } : {}),
     };
   }
 
@@ -939,6 +979,52 @@
     return items.slice(0, limit);
   }
 
+  function weakAnalysisIsStale(analysis, stats) {
+    if (!analysis) return false;
+    if (stats.attempts > (Number(analysis.attemptCount) || 0)) return true;
+    const answerCount = Number(analysis.answerCount);
+    return Number.isFinite(answerCount) && stats.total > answerCount;
+  }
+
+  function getWeakAnalysisQuestions(bank) {
+    const stats = getQuestionStats(bank.id);
+    const list = [];
+    bank.questions.forEach((question, index) => {
+      const stat = stats.get(question.id);
+      if (!stat || !stat.attempts) return;
+      list.push({
+        position: index + 1,
+        stem: question.stem,
+        type: question.type,
+        typeLabel: TYPE_META[question.type]?.label || '题目',
+        attempts: stat.attempts,
+        correct: stat.correct,
+        wrong: stat.wrong,
+        accuracy: stat.attempts ? stat.correct / stat.attempts : null,
+        lastCorrect: Boolean(stat.lastCorrect),
+        lastGiven: givenAnswerDisplay(question, stat.lastGiven),
+        correctAnswer: correctAnswerDisplay(question),
+        explanation: question.explanation,
+      });
+    });
+    list.sort(
+      (a, b) =>
+        b.wrong - a.wrong ||
+        (a.accuracy ?? 1) - (b.accuracy ?? 1) ||
+        b.attempts - a.attempts,
+    );
+    return list.slice(0, 40);
+  }
+
+  function getKnowledgeAnalysisQuestions(bank) {
+    return bank.questions.slice(0, 45).map((question) => ({
+      stem: question.stem,
+      typeLabel: TYPE_META[question.type]?.label || '题目',
+      correctAnswer: correctAnswerDisplay(question),
+      explanation: question.explanation,
+    }));
+  }
+
   function getTypeStats() {
     const map = { single: { total: 0, correct: 0 }, judge: { total: 0, correct: 0 }, fill: { total: 0, correct: 0 } };
     const bankMap = new Map(state.banks.map((bank) => [bank.id, bank]));
@@ -1035,7 +1121,15 @@
   }
 
   function getBankSearchText(bank) {
-    return [bank.title, bank.subject, bank.description, KIND_META[bank.kind]?.label, ...bank.questions.map((question) => question.stem)]
+    return [
+      bank.title,
+      bank.subject,
+      bank.description,
+      KIND_META[bank.kind]?.label,
+      ...bank.questions.map((question) => question.stem),
+      ...(bank.knowledgeAnalysis?.knowledgePoints || []).map((point) => point.name),
+      ...(bank.weakAnalysis?.weakPoints || []).map((point) => point.name),
+    ]
       .join(' ')
       .replace(/\s+/g, ' ')
       .toLowerCase();
@@ -1147,7 +1241,251 @@
           <button class="btn btn-primary btn-sm" type="button" data-action="start-quiz" data-bank="${esc(bank.id)}" data-source="all">${icon('play')}开始练习</button>
           <a class="btn btn-ghost btn-sm" href="#/bank/${encodeURIComponent(bank.id)}">查看</a>
         </div>
+        ${bankWeakAiCompactHtml(bank, stats)}
       </article>
+    `;
+  }
+
+  function knowledgeAnalysisHtml(analysis) {
+    if (!analysis) return '';
+    const points = Array.isArray(analysis.knowledgePoints) ? analysis.knowledgePoints : [];
+    const path = Array.isArray(analysis.learningPath) ? analysis.learningPath : [];
+    const focus = Array.isArray(analysis.examFocus) ? analysis.examFocus : [];
+    return `
+      <div class="analysis-result knowledge-result">
+        <div class="analysis-meta-row">
+          <span class="ai-chip">${icon('sparkles')} AI 课程知识点</span>
+          ${analysis.course ? `<span class="ai-course-name">${esc(analysis.course)}</span>` : ''}
+          <span class="ai-timestamp">${esc(formatDateTime(analysis.generatedAt))}</span>
+        </div>
+        ${analysis.overview ? `<p class="analysis-overview">${esc(analysis.overview)}</p>` : ''}
+        <div class="knowledge-points">
+          ${points
+            .map((point, index) => {
+              const importance = KNOWLEDGE_IMPORTANCE_META[point.importance] || KNOWLEDGE_IMPORTANCE_META.medium;
+              const difficulty = DIFFICULTY_META[point.difficulty] || DIFFICULTY_META.medium;
+              return `
+                <article class="knowledge-point is-${esc(point.importance || 'medium')}">
+                  <div class="knowledge-point-head">
+                    <span class="knowledge-index">${pad2(index + 1)}</span>
+                    <strong>${esc(point.name)}</strong>
+                  </div>
+                  <div class="knowledge-tags">
+                    <span class="analysis-level is-${esc(point.importance || 'medium')}">${esc(importance.label)}</span>
+                    <span class="analysis-level is-soft">${esc(difficulty.label)}</span>
+                  </div>
+                  ${point.summary ? `<p>${esc(point.summary)}</p>` : ''}
+                  ${point.tip ? `<div class="knowledge-tip">${icon('lightbulb')}<span>${esc(point.tip)}</span></div>` : ''}
+                </article>
+              `;
+            })
+            .join('')}
+        </div>
+        ${
+          path.length
+            ? `<div class="analysis-block">
+                <h4 class="analysis-block-title">${icon('layers')} 学习路径</h4>
+                <ol class="analysis-steps">${path.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>
+              </div>`
+            : ''
+        }
+        ${
+          focus.length
+            ? `<div class="analysis-block">
+                <h4 class="analysis-block-title">${icon('target')} 常见考点与易错点</h4>
+                <div class="analysis-chips">${focus.map((item) => `<span>${esc(item)}</span>`).join('')}</div>
+              </div>`
+            : ''
+        }
+        <p class="analysis-disclaimer">${icon('info')} AI 根据课程内容归纳，建议结合教材或课程大纲核对。</p>
+      </div>
+    `;
+  }
+
+  function weakAnalysisMetaHtml(analysis, stats) {
+    const parts = [];
+    if (Number(analysis.attemptCount) > 0) parts.push(`${Number(analysis.attemptCount)} 次练习`);
+    if (Number(analysis.answerCount) > 0) parts.push(`${Number(analysis.answerCount)} 题次`);
+    if (analysis.generatedAt) parts.push(formatDateTime(analysis.generatedAt));
+    const stale = weakAnalysisIsStale(analysis, stats);
+    return `
+      <div class="analysis-meta-line">
+        <span>${esc(parts.join(' · ') || 'AI 已完成分析')}</span>
+        ${stale ? '<span class="ai-stale">有新练习，结果可能已过期</span>' : ''}
+      </div>
+    `;
+  }
+
+  function weakAnalysisCompactHtml(analysis, stats) {
+    const points = Array.isArray(analysis.weakPoints) ? analysis.weakPoints : [];
+    const summary = analysis.summary || 'AI 已完成薄弱知识点分析。';
+    return `
+      <p class="analysis-summary">${esc(summary)}</p>
+      ${
+        points.length
+          ? `<div class="weak-chips">${points
+              .slice(0, 3)
+              .map((point) => {
+                const level = WEAK_LEVEL_META[point.level] || WEAK_LEVEL_META.medium;
+                return `<span class="weak-chip is-${esc(point.level || 'medium')}">${esc(point.name)}<small>${esc(level.label)}</small></span>`;
+              })
+              .join('')}</div>`
+          : ''
+      }
+      ${weakAnalysisMetaHtml(analysis, stats)}
+    `;
+  }
+
+  function weakAnalysisFullHtml(analysis, stats) {
+    const points = Array.isArray(analysis.weakPoints) ? analysis.weakPoints : [];
+    const nextSteps = Array.isArray(analysis.nextSteps) ? analysis.nextSteps : [];
+    const summary = analysis.summary || 'AI 已完成薄弱知识点分析。';
+    return `
+      <div class="analysis-result weak-result">
+        <p class="analysis-overview">${esc(summary)}</p>
+        ${
+          points.length
+            ? `<div class="weak-point-list">${points
+                .map((point, index) => {
+                  const level = WEAK_LEVEL_META[point.level] || WEAK_LEVEL_META.medium;
+                  return `
+                    <article class="weak-point-card is-${esc(point.level || 'medium')}">
+                      <div class="weak-point-head">
+                        <span class="weak-index">${pad2(index + 1)}</span>
+                        <strong>${esc(point.name)}</strong>
+                        <span class="analysis-level is-${esc(point.level || 'medium')}">${esc(level.label)}</span>
+                      </div>
+                      ${point.evidence ? `<p class="weak-evidence"><span>依据</span>${esc(point.evidence)}</p>` : ''}
+                      ${point.suggestion ? `<div class="weak-advice">${icon('lightbulb')}<p>${esc(point.suggestion)}</p></div>` : ''}
+                    </article>
+                  `;
+                })
+                .join('')}</div>`
+            : `<div class="weak-clear">${icon('circle-check')}从当前数据看，暂时没有发现明显的薄弱知识点。</div>`
+        }
+        ${
+          nextSteps.length
+            ? `<div class="analysis-block">
+                <h4 class="analysis-block-title">${icon('arrow-right')} 下一步可以这样做</h4>
+                <ol class="analysis-steps">${nextSteps.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>
+              </div>`
+            : ''
+        }
+        ${weakAnalysisMetaHtml(analysis, stats)}
+        <p class="analysis-disclaimer">${icon('info')} AI 根据历史作答归纳，建议结合题目、答案与解析核对。</p>
+      </div>
+    `;
+  }
+
+  function bankWeakAiCompactHtml(bank, stats) {
+    const analysis = bank.weakAnalysis;
+    const stale = weakAnalysisIsStale(analysis, stats);
+    const canAnalyze = stats.attempts > 0;
+    const label = analysis ? '重新分析' : 'AI 分析薄弱知识点';
+    return `
+      <div class="bank-ai-compact" data-ai-weak-card="${esc(bank.id)}">
+        <div class="bank-ai-head">
+          <span class="ai-chip">${icon('sparkles')} AI 薄弱知识点</span>
+          ${stale ? '<span class="ai-stale-pill">有新练习</span>' : ''}
+        </div>
+        ${
+          analysis
+            ? weakAnalysisCompactHtml(analysis, stats)
+            : `<p class="ai-empty">${
+                stats.attempts
+                  ? '根据你的练习记录，找出最需要巩固的知识点。'
+                  : '完成一次练习后，AI 会在这里分析你的薄弱知识点。'
+              }</p>`
+        }
+        ${
+          canAnalyze
+            ? `<div class="bank-ai-actions">
+                ${analysis ? `<a class="ai-more-link" href="#/bank/${encodeURIComponent(bank.id)}">完整分析 ${icon('arrow-right')}</a>` : ''}
+                <button class="ai-analyze-btn" type="button" data-action="analyze-weakness" data-bank="${esc(bank.id)}" data-idle-label="${esc(label)}">
+                  ${icon('sparkles')}<span class="ai-analyze-label">${esc(label)}</span>
+                </button>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  function bankKnowledgePanelHtml(bank) {
+    const analysis = bank.knowledgeAnalysis;
+    const label = analysis ? '重新分析课程知识点' : 'AI 分析课程知识点';
+    return `
+      <section class="ai-panel ai-panel--knowledge" id="bankKnowledgeAnalysis" data-ai-panel="knowledge" data-bank-id="${esc(bank.id)}">
+        <div class="ai-panel-head">
+          <div class="ai-panel-heading">
+            <span class="ai-kicker">${icon('sparkles')} AI COURSE MAP</span>
+            <h2>AI 课程知识点</h2>
+            <p>让 AI 把题库背后的课程结构梳理成知识点、学习路径与常见考点。</p>
+          </div>
+          <div class="ai-panel-actions">
+            <button class="ai-analyze-btn ai-analyze-btn--panel" type="button" data-action="analyze-knowledge" data-bank="${esc(bank.id)}" data-idle-label="${esc(label)}">
+              ${icon('sparkles')}<span class="ai-analyze-label">${esc(label)}</span>
+            </button>
+          </div>
+        </div>
+        <div class="ai-panel-body">
+          ${
+            analysis
+              ? knowledgeAnalysisHtml(analysis)
+              : `<div class="ai-empty-state">
+                  <span class="ai-empty-icon">${icon('layers')}</span>
+                  <div>
+                    <strong>还没有课程知识点分析</strong>
+                    <p>点击右上角的「AI 分析课程知识点」，让 AI 帮你梳理这套题背后的知识结构。</p>
+                  </div>
+                </div>`
+          }
+        </div>
+      </section>
+    `;
+  }
+
+  function bankWeakPanelHtml(bank) {
+    const stats = getBankStats(bank.id);
+    const analysis = bank.weakAnalysis;
+    const label = analysis ? '重新分析薄弱知识点' : 'AI 分析薄弱知识点';
+    const canAnalyze = stats.attempts > 0;
+    return `
+      <section class="ai-panel ai-panel--weak" id="bankWeakAnalysis" data-ai-panel="weak" data-bank-id="${esc(bank.id)}">
+        <div class="ai-panel-head">
+          <div class="ai-panel-heading">
+            <span class="ai-kicker">${icon('sparkles')} AI LEARNING DIAGNOSIS</span>
+            <h2>薄弱知识点分析</h2>
+            <p>AI 会根据你的练习数据归纳薄弱知识点，并给出下一步的复习建议。</p>
+          </div>
+          <div class="ai-panel-actions">
+            ${
+              canAnalyze
+                ? `<button class="ai-analyze-btn ai-analyze-btn--panel" type="button" data-action="analyze-weakness" data-bank="${esc(bank.id)}" data-idle-label="${esc(label)}">
+                    ${icon('sparkles')}<span class="ai-analyze-label">${esc(label)}</span>
+                  </button>`
+                : ''
+            }
+          </div>
+        </div>
+        <div class="ai-panel-body">
+          ${
+            analysis
+              ? weakAnalysisFullHtml(analysis, stats)
+              : `<div class="ai-empty-state">
+                  <span class="ai-empty-icon">${icon('target')}</span>
+                  <div>
+                    <strong>${canAnalyze ? '还没有进行 AI 薄弱点分析' : '先完成一次练习吧'}</strong>
+                    <p>${
+                      canAnalyze
+                        ? '点击右上角的「AI 分析薄弱知识点」，AI 会结合你的正确率、最近一次作答和错题解析进行诊断。'
+                        : '只有真实作答才能反映薄弱知识点。完成一次练习后，再回来让 AI 帮你分析。'
+                    }</p>
+                  </div>
+                </div>`
+          }
+        </div>
+      </section>
     `;
   }
 
@@ -1308,18 +1646,11 @@
           </div>
         </div>
         <div class="hero-art" aria-hidden="true">
-          <div class="hero-ring"></div>
-          <div class="sheet sheet-back"></div>
-          <div class="sheet sheet-mid">
-            <div class="sheet-label">今日练习</div>
-            <div class="sheet-lines"><i></i><i></i><i></i></div>
-          </div>
-          <div class="sheet sheet-front">
-            <span class="sheet-chip">AI 出题</span>
-            <div class="sheet-question">TCP 为什么需要三次握手？</div>
-            <div class="sheet-options"><i></i><i></i><i></i></div>
-          </div>
-          <div class="seal">炼</div>
+          <div class="hero-halo"></div>
+          <img class="hero-elysia" src="elysia-hero.webp" alt="" width="1198" height="1151">
+          <span class="hero-star hero-star--one"></span>
+          <span class="hero-star hero-star--two"></span>
+          <span class="hero-star hero-star--three"></span>
         </div>
       </section>
     `;
@@ -1602,6 +1933,7 @@
     return `
       <a class="back-link" href="#/banks">${icon('arrow-left')}返回我的题库</a>
       ${hero}
+      ${bankKnowledgePanelHtml(bank)}
       <section class="question-area">
         <div class="section-head compact">
           <div>
@@ -1625,6 +1957,7 @@
         </div>
         <div class="question-list" id="bankQuestionList">${questions}</div>
       </section>
+      ${bankWeakPanelHtml(bank)}
     `;
   }
 
@@ -1643,6 +1976,171 @@
           item.classList.toggle('hidden', filter !== 'all' && item.dataset.type !== filter);
         }
       });
+    }
+  }
+
+  // ============================================================
+  // AI 学习分析
+  // ============================================================
+  function analysisConfig() {
+    return {
+      provider: settings.provider,
+      baseUrl: settings.baseUrl,
+      model: settings.model,
+      apiKey: settings.apiKey,
+    };
+  }
+
+  function ensureAnalysisAi(featureLabel) {
+    const status = getAiStatus();
+    if (status.ready) return true;
+    openConfirm({
+      title: '需要先配置 AI 接口',
+      descHtml: `<p>${esc(featureLabel)}需要调用 AI 模型。</p><p>${esc(status.text)}</p>`,
+      confirmLabel: '去 AI 设置',
+      cancelLabel: '稍后再试',
+      tone: 'primary',
+      iconName: 'sparkles',
+      onConfirm: () => navigate('settings'),
+    });
+    return false;
+  }
+
+  function analysisErrorMessage(error) {
+    return AI.humanizeAiError(error);
+  }
+
+  function setAnalysisBusy(kind, bankId, busy) {
+    const action = kind === 'weak' ? 'analyze-weakness' : 'analyze-knowledge';
+    for (const button of $$('[data-action]')) {
+      if (button.dataset.action !== action || button.dataset.bank !== bankId) continue;
+      button.disabled = busy;
+      button.classList.toggle('is-busy', busy);
+      button.setAttribute('aria-busy', String(busy));
+      const label = $('.ai-analyze-label', button);
+      if (!label) continue;
+      if (!button.dataset.idleLabel) button.dataset.idleLabel = '重新分析';
+      label.textContent = busy ? 'AI 分析中…' : button.dataset.idleLabel;
+    }
+  }
+
+  function refreshBankAnalysisUi(bankId, kind) {
+    const bank = findBank(bankId);
+    if (!bank) return;
+    if (kind === 'weak') {
+      const stats = getBankStats(bankId);
+      for (const node of $$('[data-ai-weak-card]')) {
+        if (node.dataset.aiWeakCard === bankId) node.outerHTML = bankWeakAiCompactHtml(bank, stats);
+      }
+      for (const node of $$('[data-ai-panel="weak"]')) {
+        if (node.dataset.bankId === bankId) node.outerHTML = bankWeakPanelHtml(bank);
+      }
+      return;
+    }
+    for (const node of $$('[data-ai-panel="knowledge"]')) {
+      if (node.dataset.bankId === bankId) node.outerHTML = bankKnowledgePanelHtml(bank);
+    }
+  }
+
+  async function analyzeBankWeakness(bankId) {
+    const key = `weak:${bankId}`;
+    if (ui.aiAnalysisBusy.has(key)) {
+      toast('AI 正在分析，请稍候。', 'info');
+      return;
+    }
+    const bank = findBank(bankId);
+    if (!bank) return;
+    const stats = getBankStats(bankId);
+    if (!stats.attempts) {
+      toast('这个题库还没有练习记录，先做一次练习再来分析吧。', 'info');
+      return;
+    }
+    if (!ensureAnalysisAi('薄弱知识点分析')) return;
+    const questions = getWeakAnalysisQuestions(bank);
+    if (!questions.length) {
+      toast('还没有足够的作答数据，请先完成一次练习。', 'info');
+      return;
+    }
+    const attemptCount = stats.attempts;
+    const answerCount = stats.total;
+    ui.aiAnalysisBusy.add(key);
+    setAnalysisBusy('weak', bankId, true);
+    try {
+      const result = await AI.analyzeWeakKnowledge({
+        bankTitle: bank.title,
+        subject: bank.subject,
+        totalQuestions: bank.questions.length,
+        attempts: attemptCount,
+        answers: answerCount,
+        accuracy: stats.accuracy,
+        questions,
+        config: analysisConfig(),
+        proxy: runtime.proxy,
+      });
+      const current = findBank(bankId);
+      if (!current) return;
+      const analysis = sanitizeWeakAnalysis({ ...result, attemptCount, answerCount });
+      if (!analysis) {
+        throw new AI.AIError('AI 返回的薄弱点分析不完整，请重试。', {
+          code: 'AI_ANALYSIS_INVALID',
+          userMessage: 'AI 返回的薄弱点分析不完整，请重试。',
+        });
+      }
+      current.weakAnalysis = analysis;
+      persistState();
+      refreshBankAnalysisUi(bankId, 'weak');
+      toast('AI 薄弱知识点分析已生成', 'success');
+    } catch (error) {
+      if (error?.name !== 'AbortError') toast(`薄弱知识点分析失败：${analysisErrorMessage(error)}`, 'error', 7000);
+    } finally {
+      ui.aiAnalysisBusy.delete(key);
+      setAnalysisBusy('weak', bankId, false);
+    }
+  }
+
+  async function analyzeBankKnowledge(bankId) {
+    const key = `knowledge:${bankId}`;
+    if (ui.aiAnalysisBusy.has(key)) {
+      toast('AI 正在分析，请稍候。', 'info');
+      return;
+    }
+    const bank = findBank(bankId);
+    if (!bank) return;
+    if (!ensureAnalysisAi('课程知识点分析')) return;
+    const questions = getKnowledgeAnalysisQuestions(bank);
+    if (!questions.length) {
+      toast('这个题库里还没有可以分析的题目。', 'info');
+      return;
+    }
+    ui.aiAnalysisBusy.add(key);
+    setAnalysisBusy('knowledge', bankId, true);
+    try {
+      const result = await AI.analyzeCourseKnowledge({
+        course: bank.subject || bank.title,
+        subject: bank.subject || bank.title,
+        title: bank.title,
+        questions,
+        config: analysisConfig(),
+        proxy: runtime.proxy,
+      });
+      const current = findBank(bankId);
+      if (!current) return;
+      const analysis = sanitizeKnowledgeAnalysis(result, current.subject || current.title);
+      if (!analysis) {
+        throw new AI.AIError('AI 返回的课程知识点不完整，请重试。', {
+          code: 'AI_ANALYSIS_INVALID',
+          userMessage: 'AI 返回的课程知识点不完整，请重试。',
+        });
+      }
+      current.knowledgeAnalysis = analysis;
+      persistState();
+      refreshBankAnalysisUi(bankId, 'knowledge');
+      toast('AI 课程知识点分析已生成', 'success');
+    } catch (error) {
+      if (error?.name !== 'AbortError') toast(`课程知识点分析失败：${analysisErrorMessage(error)}`, 'error', 7000);
+    } finally {
+      ui.aiAnalysisBusy.delete(key);
+      setAnalysisBusy('knowledge', bankId, false);
     }
   }
 
@@ -1880,6 +2378,18 @@
           <label class="field-label" for="courseName">课程名称 <small>识别结果可手动修改</small></label>
           <input class="field-input" id="courseName" name="courseName" type="text" maxlength="60" placeholder="上传文件后自动识别，例如：C 语言程序设计" autocomplete="off">
         </div>
+        <div class="file-knowledge-box" id="fileKnowledgeBox">
+          <div class="file-knowledge-head">
+            <div>
+              <div class="eyebrow">${icon('sparkles')} AI 课程知识点</div>
+              <p class="field-hint">先让 AI 梳理课程知识结构，再生成题目会更有方向。</p>
+            </div>
+            <button class="ai-analyze-btn ai-analyze-btn--file" type="button" id="analyzeCourseBtn" data-idle-label="AI 分析课程知识点" disabled>
+              ${icon('sparkles')}<span class="ai-analyze-label">AI 分析课程知识点</span>
+            </button>
+          </div>
+          <div class="file-knowledge-result hidden" id="fileKnowledgeResult"></div>
+        </div>
         <div class="form-section file-engine-section">
           <div class="form-section-title">出题方式 <small>识别课程后，用 AI 或本地引擎出题</small></div>
           <div class="segmented" data-segment="engine" data-target="fileEngine" role="group" aria-label="文件出题方式">
@@ -1992,7 +2502,7 @@
     return `${head}<div class="new-layout">${form}${side}</div>`;
   }
 
-  function addGeneratedBank({ title, subject, description, questions, kind = 'ai' }) {
+  function addGeneratedBank({ title, subject, description, questions, kind = 'ai', knowledgeAnalysis = null }) {
     const now = new Date().toISOString();
     const usedQuestionIds = new Set();
     const safeQuestions = questions.map((question) => {
@@ -2001,15 +2511,18 @@
       usedQuestionIds.add(copy.id);
       return copy;
     });
+    const safeSubject = truncate(String(subject || kindMeta(kind).label).trim(), 48) || kindMeta(kind).label;
+    const safeKnowledge = knowledgeAnalysis ? sanitizeKnowledgeAnalysis(knowledgeAnalysis, safeSubject) : null;
     const bank = {
       id: uid('bank'),
       title: truncate(String(title || '未命名题库').trim(), 80) || '未命名题库',
-      subject: truncate(String(subject || kindMeta(kind).label).trim(), 48) || kindMeta(kind).label,
+      subject: safeSubject,
       description: truncate(String(description || '').trim(), 260),
       kind: Object.prototype.hasOwnProperty.call(KIND_META, kind) ? kind : 'import',
       createdAt: now,
       updatedAt: now,
       questions: safeQuestions,
+      ...(safeKnowledge ? { knowledgeAnalysis: safeKnowledge } : {}),
     };
     state.banks.unshift(bank);
     persistState();
@@ -2170,6 +2683,8 @@
     const filePreviewText = $('#filePreviewText');
     const fileWarning = $('#fileWarning');
     const courseNameInput = $('#courseName');
+    const analyzeCourseBtn = $('#analyzeCourseBtn');
+    const fileKnowledgeResult = $('#fileKnowledgeResult');
     const tabs = $$('.mode-tab', form);
     const fileBadgeLabels = {
       pdf: 'PDF',
@@ -2190,6 +2705,9 @@
     let fileState = null;
     let fileBusy = false;
     let fileRequestId = 0;
+    let courseAnalysisBusy = false;
+    let courseAnalysisRequestId = 0;
+    let courseAnalysisController = null;
     let lastAutoTitle = '';
 
     const fileEngine = () => (fileEngineInput && fileEngineInput.value === 'local' ? 'local' : 'ai');
@@ -2252,6 +2770,78 @@
       clearGenError();
     };
 
+    const updateCourseAnalyzeButton = () => {
+      if (!analyzeCourseBtn) return;
+      const label = $('.ai-analyze-label', analyzeCourseBtn);
+      analyzeCourseBtn.disabled = !fileState || courseAnalysisBusy;
+      analyzeCourseBtn.classList.toggle('is-busy', courseAnalysisBusy);
+      analyzeCourseBtn.setAttribute('aria-busy', String(courseAnalysisBusy));
+      if (label) {
+        label.textContent = courseAnalysisBusy
+          ? 'AI 分析中…'
+          : fileState?.knowledgeAnalysis
+            ? '重新分析'
+            : 'AI 分析课程知识点';
+      }
+    };
+
+    const renderCourseKnowledge = () => {
+      if (!fileKnowledgeResult) return;
+      const analysis = fileState?.knowledgeAnalysis;
+      fileKnowledgeResult.classList.toggle('hidden', !analysis);
+      fileKnowledgeResult.innerHTML = analysis ? knowledgeAnalysisHtml(analysis) : '';
+    };
+
+    const cancelCourseAnalysis = () => {
+      courseAnalysisRequestId += 1;
+      if (courseAnalysisController) {
+        courseAnalysisController.abort();
+        courseAnalysisController = null;
+      }
+      courseAnalysisBusy = false;
+    };
+
+    const handleCourseAnalysis = async () => {
+      if (!fileState || courseAnalysisBusy) return;
+      if (!ensureAnalysisAi('AI 课程知识点分析')) return;
+      clearGenError();
+      const requestId = ++courseAnalysisRequestId;
+      if (courseAnalysisController) courseAnalysisController.abort();
+      const controller = new AbortController();
+      courseAnalysisController = controller;
+      courseAnalysisBusy = true;
+      updateCourseAnalyzeButton();
+      const course = currentFileCourse();
+      try {
+        const result = await AI.analyzeCourseKnowledge({
+          course,
+          subject: course,
+          title: currentFileTitle(),
+          material: Extractor.condenseText(fileState.result.text, Extractor.AI_MATERIAL_MAX),
+          config: analysisConfig(),
+          proxy: runtime.proxy,
+          signal: controller.signal,
+        });
+        if (requestId !== courseAnalysisRequestId || !fileState || !form.isConnected) return;
+        fileState.knowledgeAnalysis = sanitizeKnowledgeAnalysis(result, course);
+        renderCourseKnowledge();
+        updateCourseAnalyzeButton();
+        toast('AI 课程知识点分析已生成', 'success');
+      } catch (error) {
+        if (error?.name === 'AbortError' || requestId !== courseAnalysisRequestId) return;
+        const settingsLink =
+          [401, 403, 404].includes(error?.status) ||
+          ['MISSING_BASE_URL', 'MISSING_MODEL', 'INVALID_BASE_URL', 'NETWORK_ERROR', 'PROXY_UNAVAILABLE'].includes(error?.code);
+        showGenError('AI 分析失败', analysisErrorMessage(error), { settingsLink });
+      } finally {
+        if (requestId === courseAnalysisRequestId) {
+          courseAnalysisBusy = false;
+          if (courseAnalysisController === controller) courseAnalysisController = null;
+          updateCourseAnalyzeButton();
+        }
+      }
+    };
+
     const renderFileState = () => {
       if (!fileState) {
         fileCard?.classList.add('hidden');
@@ -2266,6 +2856,8 @@
         if (fileWarning) fileWarning.textContent = '';
         if (courseNameInput) courseNameInput.value = '';
         if (courseFileDrop) courseFileDrop.classList.remove('has-file', 'is-dragover');
+        renderCourseKnowledge();
+        updateCourseAnalyzeButton();
         return;
       }
 
@@ -2300,6 +2892,8 @@
       if (fileDropSub) fileDropSub.textContent = `当前文件：${fileState.file.name} · ${Extractor.formatBytes(fileState.file.size)}`;
       if (courseNameInput) courseNameInput.value = detected.course;
       if (courseFileDrop) courseFileDrop.classList.add('has-file');
+      renderCourseKnowledge();
+      updateCourseAnalyzeButton();
     };
 
     const handleCourseFile = async (file) => {
@@ -2336,7 +2930,8 @@
           metadata: result.metadata,
           metadataText: result.metadataText,
         });
-        fileState = { file, result, detected };
+        cancelCourseAnalysis();
+        fileState = { file, result, detected, knowledgeAnalysis: null };
         if (!titleInput.value.trim() || titleInput.value.trim() === lastAutoTitle) {
           titleInput.value = detected.suggestedTitle || '';
         }
@@ -2443,8 +3038,11 @@
       if (file) handleCourseFile(file);
     });
 
+    analyzeCourseBtn?.addEventListener('click', handleCourseAnalysis);
+
     removeCourseFileBtn?.addEventListener('click', () => {
       const titleWasAuto = Boolean(lastAutoTitle) && titleInput.value.trim() === lastAutoTitle;
+      cancelCourseAnalysis();
       fileState = null;
       fileRequestId += 1;
       if (titleWasAuto) titleInput.value = '';
@@ -2513,6 +3111,7 @@
           description: finalDescription,
           questions: result.questions,
           kind: 'local',
+          knowledgeAnalysis: fromFile && fileState?.knowledgeAnalysis ? fileState.knowledgeAnalysis : null,
         });
         navigate(`bank/${encodeURIComponent(bank.id)}`);
         if (fromFile) {
@@ -2600,6 +3199,7 @@
           description: finalDescription,
           questions: result.questions,
           kind: 'ai',
+          knowledgeAnalysis: fromFile && fileState?.knowledgeAnalysis ? fileState.knowledgeAnalysis : null,
         });
         navigate(`bank/${encodeURIComponent(bank.id)}`);
         if (fromFile) {
@@ -3080,6 +3680,7 @@
       iconName: 'trash',
       onConfirm: () => {
         state.attempts = [];
+        for (const bank of state.banks) delete bank.weakAnalysis;
         persistState();
         updateChrome();
         renderRoute({ keepScroll: true });
@@ -4355,6 +4956,12 @@
         });
         break;
       }
+      case 'analyze-weakness':
+        analyzeBankWeakness(actionTarget.dataset.bank || '');
+        break;
+      case 'analyze-knowledge':
+        analyzeBankKnowledge(actionTarget.dataset.bank || '');
+        break;
       case 'rename-bank':
         openRenameBank(actionTarget.dataset.bank);
         break;

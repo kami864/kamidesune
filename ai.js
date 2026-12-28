@@ -63,6 +63,354 @@
     return `围绕「${truncateText(prompt, 38)}」由 AI 生成，难度：${difficultyLabel}。共 ${count} 道题。`;
   }
 
+  function analysisText(value, max = 400) {
+    return truncateText(value, max);
+  }
+
+  function normalizeLevel(value, fallback = 'medium') {
+    const text = String(value ?? '').trim().toLowerCase();
+    if (!text) return fallback;
+    if (/high|高|核心|重点|急需|严重/.test(text)) return 'high';
+    if (/low|低|了解|选学|轻/.test(text)) return 'low';
+    return 'medium';
+  }
+
+  function normalizeDifficulty(value) {
+    const text = String(value ?? '').trim().toLowerCase();
+    if (/easy|易|基础|入门|简单/.test(text)) return 'easy';
+    if (/hard|难|挑战|复杂/.test(text)) return 'hard';
+    return 'medium';
+  }
+
+  function normalizeStringList(value, maxItems, maxLength) {
+    const list = Array.isArray(value) ? value : value === undefined || value === null ? [] : [value];
+    const result = [];
+    const seen = new Set();
+    for (const item of list) {
+      const text = analysisText(
+        typeof item === 'object' && item !== null ? item.text ?? item.name ?? item.content ?? '' : item,
+        maxLength,
+      );
+      if (!text) continue;
+      const key = normalizeForMatch(text);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(text);
+      if (result.length >= maxItems) break;
+    }
+    return result;
+  }
+
+  function normalizeKnowledgeAnalysis(raw, fallbackCourse = '') {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const list = Array.isArray(raw.knowledgePoints) ? raw.knowledgePoints : Array.isArray(raw.points) ? raw.points : [];
+    const points = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const name = analysisText(item.name ?? item.title ?? item.knowledgePoint ?? item.point, 60);
+      if (!name) continue;
+      const point = {
+        name,
+        importance: normalizeLevel(item.importance ?? item.level, 'medium'),
+        difficulty: normalizeDifficulty(item.difficulty),
+        summary: analysisText(item.summary ?? item.description ?? item.detail, 320),
+        tip: analysisText(item.tip ?? item.suggestion ?? item.advice, 320),
+      };
+      if (points.some((existing) => normalizeForMatch(existing.name) === normalizeForMatch(point.name))) continue;
+      points.push(point);
+      if (points.length >= 10) break;
+    }
+    if (!points.length) return null;
+    return {
+      course: analysisText(raw.course ?? fallbackCourse, 60),
+      overview: analysisText(raw.overview ?? raw.summary, 500),
+      knowledgePoints: points,
+      learningPath: normalizeStringList(raw.learningPath ?? raw.path ?? raw.studyPath, 6, 180),
+      examFocus: normalizeStringList(raw.examFocus ?? raw.focus ?? raw.examTips, 6, 180),
+    };
+  }
+
+  function normalizeWeakAnalysis(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const list = Array.isArray(raw.weakPoints)
+      ? raw.weakPoints
+      : Array.isArray(raw.weaknesses)
+        ? raw.weaknesses
+        : Array.isArray(raw.points)
+          ? raw.points
+          : [];
+    const weakPoints = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const name = analysisText(item.name ?? item.knowledgePoint ?? item.point ?? item.title, 60);
+      if (!name) continue;
+      const point = {
+        name,
+        level: normalizeLevel(item.level ?? item.importance, 'medium'),
+        evidence: analysisText(item.evidence ?? item.reason ?? item.basis, 320),
+        suggestion: analysisText(item.suggestion ?? item.tip ?? item.advice, 320),
+      };
+      if (weakPoints.some((existing) => normalizeForMatch(existing.name) === normalizeForMatch(point.name))) continue;
+      weakPoints.push(point);
+      if (weakPoints.length >= 5) break;
+    }
+    const summary = analysisText(raw.summary ?? raw.overview ?? raw.comment, 500);
+    const nextSteps = normalizeStringList(raw.nextSteps ?? raw.next_steps ?? raw.suggestions ?? raw.actions, 4, 180);
+    if (!weakPoints.length && !summary && !nextSteps.length) return null;
+    return {
+      summary,
+      weakPoints,
+      nextSteps,
+    };
+  }
+
+  function formatKnowledgeQuestions(questions = []) {
+    return questions
+      .slice(0, 45)
+      .map((question, index) => {
+        const lines = [`${index + 1}. [${question.typeLabel || '题目'}] ${question.stem || ''}`];
+        if (question.correctAnswer) lines.push(`   答案：${analysisText(question.correctAnswer, 120)}`);
+        if (question.explanation) lines.push(`   解析：${analysisText(question.explanation, 160)}`);
+        return lines.join('\n');
+      })
+      .join('\n');
+  }
+
+  async function requestAnalysisJson({ messages, config, proxy, signal, normalize, maxTokens = 3200 }) {
+    let current = messages;
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let content = '';
+      let finishReason = '';
+      try {
+        const data = await chatCompletion({
+          config,
+          proxy,
+          messages: current,
+          temperature: 0.25,
+          maxTokens,
+          signal,
+        });
+        const extracted = extractContent(data);
+        content = extracted.content;
+        finishReason = extracted.finishReason;
+        if (!content.trim()) {
+          throw new AIError('模型没有返回分析内容。', {
+            code: 'AI_EMPTY',
+            retryable: true,
+            userMessage: '模型没有返回分析内容，请稍后重试。',
+          });
+        }
+        if (finishReason === 'length') {
+          throw new AIError('分析输出被截断。', {
+            code: 'AI_TRUNCATED',
+            retryable: true,
+            rawContent: content,
+            userMessage: '模型输出被截断，请减少分析范围后重试。',
+          });
+        }
+        let parsed;
+        try {
+          parsed = parseModelJson(content);
+        } catch {
+          throw new AIError('分析结果不是有效 JSON。', {
+            code: 'AI_ANALYSIS_PARSE',
+            retryable: true,
+            rawContent: content,
+            userMessage: '模型返回的分析结果不是有效 JSON，请重新生成。',
+          });
+        }
+        const normalized = normalize(parsed);
+        if (!normalized) {
+          throw new AIError('分析结果缺少必要字段。', {
+            code: 'AI_ANALYSIS_INVALID',
+            retryable: true,
+            rawContent: content,
+            userMessage: '模型返回的分析内容不完整，请重新生成。',
+          });
+        }
+        return normalized;
+      } catch (error) {
+        if (error?.name === 'AbortError' || signal?.aborted) throw error;
+        lastError = error;
+        if (attempt === 0 && error instanceof AIError && error.retryable) {
+          current = [
+            ...messages,
+            { role: 'assistant', content: String(content || error.rawContent || '').slice(0, 7000) },
+            {
+              role: 'user',
+              content:
+                '上一次输出不符合要求。请只输出一个严格合法的 JSON 对象，不要使用 Markdown 代码块，不要添加额外说明；字段和数量必须遵守前面的要求。',
+            },
+          ];
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw lastError || new AIError('分析失败，请稍后重试。');
+  }
+
+  async function analyzeCourseKnowledge({
+    course = '',
+    title = '',
+    subject = '',
+    material = '',
+    questions = [],
+    config,
+    proxy,
+    signal,
+  }) {
+    const materialText = String(material || '').trim();
+    const questionText = formatKnowledgeQuestions(questions);
+    if (!materialText && !questionText) {
+      throw new AIError('没有足够的课程内容可供分析。', {
+        code: 'AI_ANALYSIS_NO_INPUT',
+        userMessage: '还没有足够的课程内容。请先上传课程文件，或先让题炼生成题目。',
+      });
+    }
+    const courseName = analysisText(course || subject || title || '当前课程', 60);
+    const system = [
+      '你是一位严谨的课程教学设计专家。',
+      '你的任务是从课程资料或题库中梳理知识结构，而不是出题、答题或写营销文案。',
+      '只输出一个严格合法的 JSON 对象，不输出 Markdown 代码块、注释或任何额外说明。',
+      '不要编造资料中完全没有依据的考点；如果内容有限，就概括你能确定的主题。',
+    ].join('\n');
+    const user = [
+      '请为下面的课程整理一份知识结构图，供学生复习使用。',
+      '',
+      `【课程】${courseName}`,
+      title ? `【题库 / 资料标题】${analysisText(title, 80)}` : '',
+      materialText ? `\n【课程资料摘录】\n${analysisText(materialText, 12000)}` : '',
+      questionText ? `\n【题库题目（用于识别知识点）】\n${questionText}` : '',
+      '',
+      '【任务要求】',
+      '1. 归纳 4 到 8 个最核心的知识点；内容较少时可少于 4 个。',
+      '2. 每个知识点都要有名称、重要程度、难度、简要说明和学习建议。',
+      '3. 学习路径要按由浅入深或先修关系排序，2 到 5 步。',
+      '4. examFocus 写 2 到 5 条常见考点或易错点，每条一句话。',
+      '5. importance 只能是 high / medium / low；difficulty 只能是 easy / medium / hard。',
+      '6. 语言简洁、准确、适合中文学生阅读。',
+      '',
+      '【JSON 结构】',
+      '{',
+      '  "course": "课程名称",',
+      '  "overview": "课程内容概述",',
+      '  "knowledgePoints": [',
+      '    {"name": "知识点名称", "importance": "high", "difficulty": "medium", "summary": "核心内容", "tip": "学习或复习建议"}',
+      '  ],',
+      '  "learningPath": ["第一步", "第二步", "第三步"],',
+      '  "examFocus": ["常见考点或易错点"]',
+      '}',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const result = await requestAnalysisJson({
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      config,
+      proxy,
+      signal,
+      normalize: (parsed) => normalizeKnowledgeAnalysis(parsed, courseName),
+    });
+    return { ...result, generatedAt: new Date().toISOString() };
+  }
+
+  async function analyzeWeakKnowledge({
+    bankTitle = '',
+    subject = '',
+    totalQuestions = 0,
+    attempts = 0,
+    answers = 0,
+    accuracy = null,
+    questions = [],
+    config,
+    proxy,
+    signal,
+  }) {
+    if (!attempts) {
+      throw new AIError('还没有练习记录。', {
+        code: 'AI_NO_PRACTICE',
+        userMessage: '这个题库还没有练习记录。先完成一次练习，AI 才能根据你的作答分析薄弱知识点。',
+      });
+    }
+    if (!Array.isArray(questions) || !questions.length) {
+      throw new AIError('没有可以分析的作答数据。', {
+        code: 'AI_ANALYSIS_NO_INPUT',
+        userMessage: '还没有可用于分析的作答数据，请先完成一次练习。',
+      });
+    }
+    const accuracyLabel = accuracy === null || accuracy === undefined ? '暂无' : `${Math.round(accuracy * 100)}%`;
+    const system = [
+      '你是一位耐心的学习诊断老师。',
+      '你的任务是根据学生的真实作答数据，归纳最需要巩固的知识点，并给出具体、可执行的复习建议。',
+      '只输出一个严格合法的 JSON 对象，不输出 Markdown 代码块、注释或额外说明。',
+      '不要只复述题目或按题号列清单；要把多道题反映出的问题归纳成知识点。',
+      '证据不足时要明确说明样本有限，不要过度推断。',
+    ].join('\n');
+    const questionLines = questions
+      .slice(0, 35)
+      .map((question, index) => {
+        const lines = [
+          `${index + 1}. [${question.typeLabel || '题目'}] ${question.stem || ''}`,
+          `   作答 ${question.attempts} 次，答对 ${question.correct} 次，答错 ${question.wrong} 次，正确率 ${
+            question.accuracy === null || question.accuracy === undefined
+              ? '—'
+              : `${Math.round(question.accuracy * 100)}%`
+          }；最近一次${question.lastCorrect ? '答对' : '答错'}。`,
+        ];
+        if (!question.lastCorrect) lines.push(`   最近作答：${analysisText(question.lastGiven || '未作答', 120)}`);
+        if (question.correctAnswer) lines.push(`   正确答案：${analysisText(question.correctAnswer, 120)}`);
+        if (question.explanation) lines.push(`   解析：${analysisText(question.explanation, 140)}`);
+        return lines.join('\n');
+      })
+      .join('\n');
+    const user = [
+      '请根据以下题库与作答数据，分析学生的薄弱知识点。',
+      '',
+      `【题库】${analysisText(bankTitle || '未命名题库', 80)}`,
+      `【课程 / 学科】${analysisText(subject || '未分类', 60)}`,
+      `【题目总数】${totalQuestions}`,
+      `【练习次数】${attempts}`,
+      `【累计作答】${answers} 题次`,
+      `【累计正确率】${accuracyLabel}`,
+      '',
+      '【已练习题目及作答统计】',
+      questionLines,
+      '',
+      '【分析要求】',
+      '1. 重点看错误率、最近一次是否答错、以及多道题是否指向同一个知识点。',
+      '2. 如果有明确的薄弱点，归纳 2 到 5 个，按紧迫程度从高到低排列；不要把正确率很高的题强行说成薄弱点。',
+      '   如果所有作答都很好、没有明显薄弱点，weakPoints 可以返回空数组，并在 summary 中说明掌握情况。',
+      '3. 每个薄弱点给出 level（high / medium / low）、evidence（引用作答数据，避免大段复述题干）和 suggestion（具体到复习什么、怎么练）。',
+      '4. 如果总作答次数少于 5 次，必须在 summary 中说明样本较少，结论仅供参考。',
+      '5. nextSteps 给出 2 到 4 条下一步行动建议。',
+      '6. 语言温和、具体，不制造焦虑。',
+      '',
+      '【JSON 结构】',
+      '{',
+      '  "summary": "总体评价",',
+      '  "weakPoints": [',
+      '    {"name": "薄弱知识点", "level": "high", "evidence": "从作答数据看出的依据", "suggestion": "具体复习建议"}',
+      '  ],',
+      '  "nextSteps": ["下一步行动"]',
+      '}',
+    ].join('\n');
+    const result = await requestAnalysisJson({
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      config,
+      proxy,
+      signal,
+      normalize: normalizeWeakAnalysis,
+    });
+    return { ...result, generatedAt: new Date().toISOString() };
+  }
+
   function buildQuestionMessages({
     prompt,
     title,
@@ -904,6 +1252,8 @@
     AIError,
     MAX_BATCH_SIZE,
     MAX_QUESTION_COUNT,
+    analyzeCourseKnowledge,
+    analyzeWeakKnowledge,
     allocateTypes,
     buildChatEndpoint,
     buildQuestionMessages,
@@ -911,8 +1261,10 @@
     extractContent,
     generateQuestionsWithAI,
     humanizeAiError,
+    normalizeKnowledgeAnalysis,
     normalizeAiQuestions,
     normalizeQuestion,
+    normalizeWeakAnalysis,
     parseModelJson,
     testConnection,
   };

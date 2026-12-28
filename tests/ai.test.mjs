@@ -206,6 +206,116 @@ check(progress.join(',') === '20,40,60,80,100', '分批生成时按完成数量�
 check(new Set(batched.questions.map((question) => question.stem)).size === 100, '合并后的题目不重复');
 check(batched.description.includes('共 100 道题'), '题库简介使用最终题目总数');
 
+console.log('5. AI 学习分析');
+const analysisConfig = { baseUrl: 'http://mock.local/v1', model: 'mock-model', apiKey: '' };
+let analysisCalls = 0;
+let analysisMessages = [];
+fetchHandler = async (url, options) => {
+  const payload = JSON.parse(options.body);
+  analysisCalls += 1;
+  analysisMessages = payload.messages;
+  const content =
+    analysisCalls === 1
+      ? '这不是 JSON'
+      : JSON.stringify({
+          course: '数据结构',
+          overview: '围绕线性结构与树形结构展开。',
+          knowledgePoints: [
+            { name: '线性表', importance: '重点', difficulty: '基础', summary: '顺序存储与链式存储。', tip: '比较两种存储方式。' },
+            { name: '二叉树', importance: '了解', difficulty: '偏难', summary: '树与遍历。', tip: '手写递归遍历。' },
+          ],
+          learningPath: ['先学线性表', '再学二叉树'],
+          examFocus: ['链表操作', '二叉树遍历'],
+        });
+  return {
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        choices: [{ message: { content }, finish_reason: 'stop' }],
+      }),
+  };
+};
+const knowledgeAnalysis = await AI.analyzeCourseKnowledge({
+  course: '数据结构',
+  title: '数据结构期中复习',
+  material: '线性表是最基本的数据结构，二叉树是一种树形结构。',
+  questions: [{ stem: '栈和队列有什么区别？', typeLabel: '单选题', correctAnswer: 'A', explanation: '栈后进先出。' }],
+  config: analysisConfig,
+  proxy: false,
+});
+check(analysisCalls === 2, '课程知识点 JSON 解析失败时会自动重试');
+check(knowledgeAnalysis.course === '数据结构' && knowledgeAnalysis.knowledgePoints.length === 2, '课程知识点分析归一化成功');
+check(knowledgeAnalysis.knowledgePoints[0].importance === 'high' && knowledgeAnalysis.knowledgePoints[0].difficulty === 'easy', '中文重要程度与难度映射正确');
+check(knowledgeAnalysis.knowledgePoints[1].importance === 'low' && knowledgeAnalysis.knowledgePoints[1].difficulty === 'hard', '了解与偏难映射正确');
+check(knowledgeAnalysis.learningPath.length === 2 && knowledgeAnalysis.examFocus.length === 2, '保留学习路径与常见考点');
+check(analysisMessages.map((message) => message.content).join('\n').includes('线性表是最基本的数据结构'), '课程分析提示词包含课程资料');
+
+let weakPrompt = '';
+fetchHandler = async (url, options) => {
+  const payload = JSON.parse(options.body);
+  weakPrompt = payload.messages.map((message) => message.content).join('\n');
+  return {
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                summary: '样本较少，指针与链表相关题目错误较集中。',
+                weakPoints: [
+                  { name: '链表指针操作', level: '高', evidence: '链表题作答 2 次均错误。', suggestion: '重画指针变化过程。' },
+                  { name: '复杂度分析', level: '中', evidence: '部分题目耗时较长。', suggestion: '练习循环次数统计。' },
+                ],
+                nextSteps: ['重做本次错题', '整理指针操作步骤'],
+              }),
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      }),
+  };
+};
+const weakAnalysis = await AI.analyzeWeakKnowledge({
+  bankTitle: '数据结构 · 链表练习',
+  subject: '数据结构',
+  totalQuestions: 10,
+  attempts: 2,
+  answers: 10,
+  accuracy: 0.5,
+  questions: [
+    {
+      stem: '单链表插入节点时需要修改几个指针？',
+      typeLabel: '单选题',
+      attempts: 2,
+      correct: 0,
+      wrong: 2,
+      accuracy: 0,
+      lastCorrect: false,
+      lastGiven: 'B. 1 个',
+      correctAnswer: 'C. 2 个',
+      explanation: '先连接后继，再修改前驱的 next。',
+    },
+  ],
+  config: analysisConfig,
+  proxy: false,
+});
+check(weakAnalysis.summary.includes('样本较少'), '薄弱点分析保留样本量提示');
+check(weakAnalysis.weakPoints.length === 2 && weakAnalysis.weakPoints[0].level === 'high', '薄弱点与等级归一化成功');
+check(weakAnalysis.nextSteps.length === 2, '薄弱点分析保留下一步建议');
+check(weakPrompt.includes('【练习次数】2') && weakPrompt.includes('【累计作答】10 题次'), '薄弱点提示词包含练习规模');
+check(weakPrompt.includes('单链表插入节点时需要修改几个指针') && weakPrompt.includes('最近一次答错'), '薄弱点提示词包含题目与最近作答');
+check(AI.normalizeWeakAnalysis({ summary: '掌握得很好。', weakPoints: [], nextSteps: [] })?.weakPoints.length === 0, '没有明显薄弱点时允许返回空列表');
+let noPracticeCode = '';
+try {
+  await AI.analyzeWeakKnowledge({ bankTitle: '空练习', attempts: 0, questions: [], config: analysisConfig, proxy: false });
+} catch (error) {
+  noPracticeCode = error.code;
+}
+check(noPracticeCode === 'AI_NO_PRACTICE', '没有练习记录时拒绝生成薄弱点分析');
+
 console.log('');
 if (failures) {
   console.error(`共 ${failures} 项失败。`);

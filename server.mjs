@@ -17,7 +17,7 @@ import { createRequire } from 'node:module';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const HOST = '127.0.0.1';
 const APP_NAME = '题炼';
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 const argv = process.argv.slice(2);
 const noOpen = argv.includes('--no-open');
@@ -34,11 +34,13 @@ const PUBLIC_FILES = new Map([
   ['/', { file: 'index.html', type: 'text/html; charset=utf-8' }],
   ['/index.html', { file: 'index.html', type: 'text/html; charset=utf-8' }],
   ['/styles.css', { file: 'styles.css', type: 'text/css; charset=utf-8' }],
+  ['/elysia.css', { file: 'elysia.css', type: 'text/css; charset=utf-8' }],
   ['/generator.js', { file: 'generator.js', type: 'text/javascript; charset=utf-8' }],
   ['/extractor.js', { file: 'extractor.js', type: 'text/javascript; charset=utf-8' }],
   ['/ai.js', { file: 'ai.js', type: 'text/javascript; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
   ['/favicon.svg', { file: 'favicon.svg', type: 'image/svg+xml' }],
+  ['/elysia-hero.webp', { file: 'elysia-hero.webp', type: 'image/webp' }],
   ['/favicon.ico', { file: 'favicon.ico', type: 'image/x-icon' }],
 ]);
 
