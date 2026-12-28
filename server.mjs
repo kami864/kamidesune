@@ -9,6 +9,8 @@
  */
 import http from 'node:http';
 import path from 'node:path';
+import os from 'node:os';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -17,12 +19,13 @@ import { createRequire } from 'node:module';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const HOST = '127.0.0.1';
 const APP_NAME = '题炼';
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 
 const argv = process.argv.slice(2);
 const noOpen = argv.includes('--no-open');
 const portArg = readArg('--port') ?? process.env.PORT;
 const preferredPort = Number(portArg) || 8787;
+let activePort = preferredPort;
 
 function readArg(name) {
   const index = argv.indexOf(name);
@@ -48,6 +51,9 @@ const PUBLIC_FILES = new Map([
 const MAX_BODY_BYTES = 1_500_000;
 const MAX_WORD_BYTES = 35 * 1024 * 1024;
 const AI_TIMEOUT_MS = 150_000;
+const LAN_HOST = '0.0.0.0';
+const LAN_MAX_PAYLOAD_BYTES = 9 * 1024 * 1024;
+const LAN_SLOT_TTL_MS = 30 * 60 * 1000;
 const require = createRequire(import.meta.url);
 
 let WordExtractor = null;
@@ -73,13 +79,13 @@ function sendError(res, status, message, extra = {}) {
   sendJson(res, status, { error: { message, ...extra } });
 }
 
-async function readBody(req) {
+async function readBody(req, limit = MAX_BODY_BYTES, tooLargeMessage = '请求内容太大，请减少生成的题目数量后重试。') {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > MAX_BODY_BYTES) {
-      const error = new Error('请求内容太大，请减少生成的题目数量后重试。');
+    if (total > limit) {
+      const error = new Error(tooLargeMessage);
       error.statusCode = 413;
       throw error;
     }
@@ -365,7 +371,274 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
-const server = http.createServer(async (req, res) => {
+// ============================================================
+// 手机同步（局域网互传）
+// ============================================================
+const lan = {
+  server: null,
+  port: 0,
+  token: '',
+  startedAt: 0,
+  slots: { pc: null, phone: null },
+};
+
+function isLoopbackRequest(req) {
+  const address = String(req.socket?.remoteAddress || '');
+  return address === '::1' || address === '127.0.0.1' || address === '::ffff:127.0.0.1' || address.startsWith('127.');
+}
+
+function tokenMatches(req) {
+  const supplied = String(req.headers['x-tilian-lan-token'] || '');
+  if (!lan.token || !supplied) return false;
+  const received = Buffer.from(supplied, 'utf8');
+  const expected = Buffer.from(lan.token, 'utf8');
+  return received.length === expected.length && timingSafeEqual(received, expected);
+}
+
+function getLanAddresses() {
+  const list = [];
+  let interfaces = {};
+  try {
+    interfaces = os.networkInterfaces();
+  } catch {
+    interfaces = {};
+  }
+  for (const [name, entries] of Object.entries(interfaces)) {
+    for (const entry of entries || []) {
+      if (!entry || entry.internal) continue;
+      const family = typeof entry.family === 'string' ? entry.family : entry.family === 4 ? 'IPv4' : 'IPv6';
+      if (family !== 'IPv4') continue;
+      const address = String(entry.address || '');
+      if (!address || address.startsWith('169.254.')) continue;
+      const lower = name.toLowerCase();
+      let priority = 30;
+      if (address.startsWith('192.168.')) priority = 0;
+      else if (address.startsWith('10.')) priority = 1;
+      else if (/^172\.(1[6-9]|2\d|3[01])\./.test(address)) priority = 2;
+      if (/wi-?fi|wlan|wireless|无线/.test(lower)) priority -= 3;
+      else if (/ethernet|以太网/.test(lower)) priority -= 2;
+      if (/virtual|vmware|virtualbox|vbox|wsl|hyper-v|vethernet|docker|tailscale|zerotier|vpn|tap|tun|loopback/.test(lower)) priority += 30;
+      list.push({ address, name: String(name), priority });
+    }
+  }
+  list.sort((a, b) => a.priority - b.priority || a.address.localeCompare(b.address));
+  const seen = new Set();
+  const result = [];
+  for (const item of list) {
+    if (seen.has(item.address)) continue;
+    seen.add(item.address);
+    result.push({ address: item.address, name: item.name });
+  }
+  return result;
+}
+
+function pruneLanSlots(now = Date.now()) {
+  for (const target of ['pc', 'phone']) {
+    const slot = lan.slots[target];
+    if (slot && now - slot.offeredAt > LAN_SLOT_TTL_MS) lan.slots[target] = null;
+  }
+}
+
+function lanSlotInfo(slot) {
+  if (!slot) return null;
+  return { offeredAt: new Date(slot.offeredAt).toISOString(), size: slot.size, meta: slot.meta };
+}
+
+function lanSlotsInfo() {
+  pruneLanSlots();
+  return { pc: lanSlotInfo(lan.slots.pc), phone: lanSlotInfo(lan.slots.phone) };
+}
+
+function lanSession(includeToken = false) {
+  pruneLanSlots();
+  const info = {
+    enabled: Boolean(lan.server),
+    port: lan.port || 0,
+    startedAt: lan.startedAt ? new Date(lan.startedAt).toISOString() : '',
+    addresses: lan.server ? getLanAddresses() : [],
+    slots: lanSlotsInfo(),
+  };
+  if (includeToken && lan.token) info.token = lan.token;
+  return info;
+}
+
+function summarizeLanPayload(payload) {
+  const banks = Array.isArray(payload?.banks) ? payload.banks : [];
+  const attempts = Array.isArray(payload?.attempts) ? payload.attempts : [];
+  const courseMaps = Array.isArray(payload?.courseMaps) ? payload.courseMaps : [];
+  let questions = 0;
+  for (const bank of banks) {
+    if (Array.isArray(bank?.questions)) questions += bank.questions.length;
+  }
+  return {
+    banks: banks.length,
+    questions,
+    attempts: attempts.length,
+    courseMaps: courseMaps.length,
+    exportedAt: typeof payload?.exportedAt === 'string' ? payload.exportedAt : '',
+  };
+}
+
+async function readLanJsonBody(req, limit = 120_000) {
+  const text = await readBody(req, limit, '同步请求内容太大。');
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    const error = new Error('请求格式不正确，应为 JSON。');
+    error.statusCode = 400;
+    throw error;
+  }
+}
+
+function methodNotAllowed(res, allow) {
+  res.writeHead(405, { Allow: allow, 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Method Not Allowed');
+}
+
+async function startLanServer() {
+  if (lan.server) return lan;
+  let lastError = null;
+  const startPort = (Number(activePort) || preferredPort) + 1;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const port = startPort + attempt;
+    const candidate = http.createServer(handleRequest);
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (error) => {
+          candidate.off('listening', onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          candidate.off('error', onError);
+          candidate.on('error', (error) => console.error(`手机同步服务错误：${error.message}`));
+          resolve();
+        };
+        candidate.once('error', onError);
+        candidate.once('listening', onListening);
+        candidate.listen(port, LAN_HOST);
+      });
+    } catch (error) {
+      lastError = error;
+      try {
+        candidate.close();
+      } catch {}
+      if (error?.code !== 'EADDRINUSE') break;
+      continue;
+    }
+    lan.server = candidate;
+    lan.port = port;
+    lan.token = randomBytes(24).toString('base64url');
+    lan.startedAt = Date.now();
+    lan.slots = { pc: null, phone: null };
+    console.log(`  手机同步已开启：局域网端口 ${port}（仅同一 Wi-Fi 内可访问）`);
+    return lan;
+  }
+  const reason = lastError?.code === 'EADDRINUSE' ? '附近的端口都被占用了' : lastError?.message || '局域网服务启动失败';
+  throw Object.assign(new Error(`无法开启手机同步：${reason}`), { statusCode: 500 });
+}
+
+async function stopLanServer() {
+  const target = lan.server;
+  lan.server = null;
+  lan.port = 0;
+  lan.token = '';
+  lan.startedAt = 0;
+  lan.slots = { pc: null, phone: null };
+  if (!target) return;
+  try {
+    if (typeof target.closeAllConnections === 'function') target.closeAllConnections();
+  } catch {}
+  await new Promise((resolve) => {
+    try {
+      target.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+  console.log('  手机同步已关闭');
+}
+
+async function handleLanRequest(req, res, pathname) {
+  if (pathname === '/api/lan/session') {
+    if (req.method !== 'GET') return methodNotAllowed(res, 'GET');
+    if (isLoopbackRequest(req)) return sendJson(res, 200, lanSession(Boolean(lan.token)));
+    if (lan.token && tokenMatches(req)) return sendJson(res, 200, lanSession(false));
+    return sendError(res, 401, '手机同步配对码无效或已过期。请在电脑上重新开启手机同步并重新扫码。', { code: 'LAN_TOKEN_INVALID' });
+  }
+
+  if (pathname === '/api/lan/start') {
+    if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+    if (!isLoopbackRequest(req)) return sendError(res, 403, '只能在运行题炼的电脑上开启或关闭手机同步。', { code: 'LAN_LOCAL_ONLY' });
+    await startLanServer();
+    return sendJson(res, 200, lanSession(true));
+  }
+
+  if (pathname === '/api/lan/stop') {
+    if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+    if (!isLoopbackRequest(req)) return sendError(res, 403, '只能在运行题炼的电脑上开启或关闭手机同步。', { code: 'LAN_LOCAL_ONLY' });
+    await stopLanServer();
+    return sendJson(res, 200, lanSession(false));
+  }
+
+  if (!lan.token || !tokenMatches(req)) {
+    return sendError(res, 401, '手机同步配对码无效或已过期。请在电脑上重新开启手机同步并重新扫码。', { code: 'LAN_TOKEN_INVALID' });
+  }
+
+  if (pathname === '/api/lan/slots') {
+    if (req.method !== 'GET') return methodNotAllowed(res, 'GET');
+    return sendJson(res, 200, { ok: true, enabled: Boolean(lan.server), slots: lanSlotsInfo() });
+  }
+
+  if (pathname === '/api/lan/offer') {
+    if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+    const body = await readLanJsonBody(req, LAN_MAX_PAYLOAD_BYTES + 256 * 1024);
+    const target = String(body?.target || '');
+    if (!['pc', 'phone'].includes(target)) return sendError(res, 400, '同步目标不正确。');
+    const payload = body?.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return sendError(res, 400, '同步数据格式不正确。');
+    if (!Array.isArray(payload.banks) || !Array.isArray(payload.attempts)) return sendError(res, 400, '同步数据缺少题库或答题记录。');
+    if (payload.courseMaps !== undefined && !Array.isArray(payload.courseMaps)) {
+      return sendError(res, 400, '同步数据中的课程知识地图格式不正确。');
+    }
+    const size = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+    if (size > LAN_MAX_PAYLOAD_BYTES) return sendError(res, 413, '同步数据太大，请先精简或删除部分题库后再试。');
+    const meta = summarizeLanPayload(payload);
+    lan.slots[target] = { payload, meta, size, offeredAt: Date.now() };
+    return sendJson(res, 200, { ok: true, enabled: Boolean(lan.server), target, slots: lanSlotsInfo() });
+  }
+
+  if (pathname === '/api/lan/take') {
+    if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+    const body = await readLanJsonBody(req);
+    const target = String(body?.target || '');
+    if (!['pc', 'phone'].includes(target)) return sendError(res, 400, '同步目标不正确。');
+    pruneLanSlots();
+    const slot = lan.slots[target];
+    if (!slot) return sendJson(res, 200, { ok: true, empty: true, payload: null, slots: lanSlotsInfo() });
+    lan.slots[target] = null;
+    return sendJson(res, 200, {
+      ok: true,
+      empty: false,
+      payload: slot.payload,
+      meta: slot.meta,
+      offeredAt: new Date(slot.offeredAt).toISOString(),
+      slots: lanSlotsInfo(),
+    });
+  }
+
+  if (pathname === '/api/lan/clear') {
+    if (req.method !== 'POST') return methodNotAllowed(res, 'POST');
+    const body = await readLanJsonBody(req);
+    const target = String(body?.target || '');
+    if (!['pc', 'phone'].includes(target)) return sendError(res, 400, '同步目标不正确。');
+    lan.slots[target] = null;
+    return sendJson(res, 200, { ok: true, slots: lanSlotsInfo() });
+  }
+
+  return sendError(res, 404, '未知的手机同步接口。');
+}
+
+async function handleRequest(req, res) {
   let pathname = '/';
   try {
     pathname = decodeURIComponent(new URL(req.url, `http://${HOST}`).pathname);
@@ -381,6 +654,19 @@ const server = http.createServer(async (req, res) => {
       proxy: true,
       time: new Date().toISOString(),
     });
+  }
+
+  if (pathname.startsWith('/api/lan/')) {
+    try {
+      await handleLanRequest(req, res, pathname);
+    } catch (error) {
+      if (!res.headersSent) {
+        sendError(res, error.statusCode || 500, error.message || '手机同步处理失败。');
+      } else {
+        res.end();
+      }
+    }
+    return;
   }
 
   if (pathname === '/api/chat') {
@@ -420,7 +706,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   await serveStatic(req, res, pathname);
-});
+}
+
+const server = http.createServer(handleRequest);
 
 function listen(port) {
   return new Promise((resolve, reject) => {
@@ -475,6 +763,7 @@ async function main() {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     try {
       await listen(port);
+      activePort = port;
       lastError = null;
       break;
     } catch (error) {

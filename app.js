@@ -9,9 +9,10 @@
   const AI = globalThis.TilianAI;
   const Extractor = globalThis.TilianExtractor;
 
-  const APP_VERSION = '1.4.0';
+  const APP_VERSION = '1.5.0';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
+  const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
   const TYPE_ORDER = ['single', 'judge', 'fill'];
   const MODE_LABELS = { practice: '练习模式', exam: '考试模式' };
   const NAV_TITLES = {
@@ -22,6 +23,7 @@
     courses: '课程知识地图',
     wrong: '错题本',
     stats: '数据统计',
+    sync: '手机同步',
     settings: 'AI 设置',
   };
 
@@ -128,6 +130,7 @@
 
   let state = { version: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), banks: [], attempts: [], courseMaps: [] };
   let settings = defaultSettings();
+  let lanUrlToken = '';
   const runtime = { proxy: false, fileMode: location.protocol === 'file:', checked: false };
   const ui = {
     route: { name: 'home' },
@@ -135,6 +138,7 @@
     genTimer: null,
     genProgressText: '',
     aiAnalysisBusy: new Set(),
+    lanPollTimer: null,
     courseMapId: '',
     courseMapBusy: false,
     courseMapBusyCourse: '',
@@ -2739,6 +2743,649 @@
       if (ui.genAbort === controller) ui.genAbort = null;
       removeGenerationOverlay();
     }
+  }
+
+  // ============================================================
+  // 手机同步（局域网互传）
+  // ============================================================
+  function lanToken() {
+    try {
+      const stored = sessionStorage.getItem(LAN_TOKEN_KEY);
+      if (stored) return stored;
+    } catch {
+      // 无痕模式可能禁用 sessionStorage，继续使用 URL 中读到的临时配对码。
+    }
+    return lanUrlToken;
+  }
+
+  function captureLanTokenFromUrl() {
+    try {
+      const url = new URL(location.href);
+      const token = url.searchParams.get('lan');
+      if (!token) return;
+      lanUrlToken = token;
+      try {
+        sessionStorage.setItem(LAN_TOKEN_KEY, token);
+      } catch {
+        // ignore
+      }
+      url.searchParams.delete('lan');
+      history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+      // 地址异常时忽略，页面照常加载。
+    }
+  }
+
+  async function lanApi(path, { method = 'GET', body, token = '' } = {}) {
+    const headers = {};
+    if (token) headers['X-Tilian-Lan-Token'] = token;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let response;
+    try {
+      response = await fetch(new URL(`api/lan/${path}`, document.baseURI), {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        cache: 'no-store',
+      });
+    } catch {
+      throw new Error('连接不到电脑上的题炼同步服务，请确认电脑仍在运行题炼，并且手机和电脑连接的是同一个 Wi-Fi。');
+    }
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    if (!response.ok) {
+      const error = new Error(data?.error?.message || `同步请求失败（${response.status}）`);
+      error.status = response.status;
+      error.code = data?.error?.code || '';
+      throw error;
+    }
+    return data || {};
+  }
+
+  function buildSyncPayload() {
+    return {
+      app: '题炼',
+      version: APP_VERSION,
+      exportedAt: new Date().toISOString(),
+      banks: state.banks,
+      attempts: state.attempts,
+      courseMaps: state.courseMaps || [],
+    };
+  }
+
+  function summarizeSyncData(data) {
+    const banks = Array.isArray(data?.banks) ? data.banks : [];
+    const attempts = Array.isArray(data?.attempts) ? data.attempts : [];
+    const courseMaps = Array.isArray(data?.courseMaps) ? data.courseMaps : [];
+    let questions = 0;
+    for (const bank of banks) {
+      if (Array.isArray(bank?.questions)) questions += bank.questions.length;
+    }
+    return { banks: banks.length, questions, attempts: attempts.length, courseMaps: courseMaps.length };
+  }
+
+  function formatSyncSummary(meta) {
+    if (!meta) return '暂无数据';
+    return `${Number(meta.banks) || 0} 个题库 · ${Number(meta.questions) || 0} 道题 · ${Number(meta.attempts) || 0} 次练习记录 · ${Number(meta.courseMaps) || 0} 份课程地图`;
+  }
+
+  function syncTimestamp(value) {
+    const date = toDate(value);
+    return date ? date.getTime() : 0;
+  }
+
+  function parseSyncPayload(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('同步数据格式不正确。');
+    if (!Array.isArray(payload.banks) || !Array.isArray(payload.attempts)) throw new Error('同步数据缺少题库或答题记录。');
+    try {
+      return sanitizeData({
+        version: 1,
+        createdAt: payload.createdAt,
+        updatedAt: payload.updatedAt,
+        banks: payload.banks,
+        attempts: payload.attempts,
+        courseMaps: Array.isArray(payload.courseMaps) ? payload.courseMaps : [],
+      });
+    } catch (error) {
+      throw new Error(`同步数据无法读取：${error.message}`);
+    }
+  }
+
+  function pickNewerSyncAnalysis(first, second) {
+    if (!first) return second || null;
+    if (!second) return first;
+    return syncTimestamp(second.generatedAt) > syncTimestamp(first.generatedAt) ? second : first;
+  }
+
+  function mergeSyncBank(localBank, remoteBank) {
+    const localAt = syncTimestamp(localBank.updatedAt);
+    const remoteAt = syncTimestamp(remoteBank.updatedAt);
+    const base = remoteAt > localAt ? remoteBank : localBank;
+    const other = base === remoteBank ? localBank : remoteBank;
+    const mergedQuestions = Array.isArray(base.questions) ? base.questions.slice() : [];
+    const seenIds = new Set(mergedQuestions.map((question) => question.id));
+    const seenStems = new Set(mergedQuestions.map((question) => normalizeForCompare(question.stem)));
+    for (const question of other.questions || []) {
+      if (seenIds.has(question.id)) continue;
+      const stemKey = normalizeForCompare(question.stem);
+      if (seenStems.has(stemKey)) continue;
+      seenIds.add(question.id);
+      seenStems.add(stemKey);
+      mergedQuestions.push(question);
+    }
+    const createdA = syncTimestamp(localBank.createdAt);
+    const createdB = syncTimestamp(remoteBank.createdAt);
+    const merged = {
+      ...base,
+      questions: mergedQuestions,
+      createdAt: createdA && createdB ? (createdA <= createdB ? localBank.createdAt : remoteBank.createdAt) : base.createdAt,
+      updatedAt: remoteAt > localAt ? remoteBank.updatedAt : localBank.updatedAt,
+    };
+    if (merged.description) {
+      merged.description = merged.description.replace(/共\s*\d+\s*道题/g, `共 ${mergedQuestions.length} 道题`);
+    }
+    const knowledge = pickNewerSyncAnalysis(localBank.knowledgeAnalysis, remoteBank.knowledgeAnalysis);
+    if (knowledge) merged.knowledgeAnalysis = knowledge;
+    else delete merged.knowledgeAnalysis;
+    const weak = pickNewerSyncAnalysis(localBank.weakAnalysis, remoteBank.weakAnalysis);
+    if (weak) merged.weakAnalysis = weak;
+    else delete merged.weakAnalysis;
+    return merged;
+  }
+
+  function mergeSyncState(remotePayload) {
+    const remote = parseSyncPayload(remotePayload);
+    const localAttemptIds = new Set(state.attempts.map((attempt) => attempt.id));
+    const attempts = state.attempts.concat(remote.attempts.filter((attempt) => !localAttemptIds.has(attempt.id)));
+    attempts.sort(
+      (a, b) =>
+        syncTimestamp(a.finishedAt || a.startedAt) - syncTimestamp(b.finishedAt || b.startedAt) ||
+        String(a.id).localeCompare(String(b.id)),
+    );
+    const remoteBanks = new Map(remote.banks.map((bank) => [bank.id, bank]));
+    const localBankIds = new Set(state.banks.map((bank) => bank.id));
+    const banks = state.banks.map((bank) => {
+      const remoteBank = remoteBanks.get(bank.id);
+      return remoteBank ? mergeSyncBank(bank, remoteBank) : bank;
+    });
+    for (const remoteBank of remote.banks) {
+      if (!localBankIds.has(remoteBank.id)) banks.push(remoteBank);
+    }
+    const mapById = new Map();
+    for (const map of [...(state.courseMaps || []), ...(remote.courseMaps || [])]) {
+      const existing = mapById.get(map.id);
+      if (!existing || syncTimestamp(map.generatedAt) > syncTimestamp(existing.generatedAt)) mapById.set(map.id, map);
+    }
+    const mapByCourse = new Map();
+    for (const map of mapById.values()) {
+      const key = courseMapKey(map.course);
+      const existing = mapByCourse.get(key);
+      if (!existing || syncTimestamp(map.generatedAt) > syncTimestamp(existing.generatedAt)) mapByCourse.set(key, map);
+    }
+    const courseMaps = [...mapByCourse.values()]
+      .sort((a, b) => syncTimestamp(b.generatedAt) - syncTimestamp(a.generatedAt))
+      .slice(0, COURSE_MAP_MAX);
+    return {
+      ...state,
+      banks,
+      attempts,
+      courseMaps,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  function applySyncPayload(payload, mode = 'merge') {
+    try {
+      if (mode === 'replace') {
+        const remote = parseSyncPayload(payload);
+        state = {
+          ...state,
+          banks: remote.banks,
+          attempts: remote.attempts,
+          courseMaps: remote.courseMaps,
+          updatedAt: new Date().toISOString(),
+        };
+        ui.courseMapId = state.courseMaps[0]?.id || '';
+      } else {
+        state = mergeSyncState(payload);
+      }
+      if (ui.courseMapId && !getCourseMap(ui.courseMapId)) ui.courseMapId = state.courseMaps[0]?.id || '';
+      if (!ui.courseMapId && state.courseMaps.length) ui.courseMapId = state.courseMaps[0].id;
+      persistState();
+      updateChrome();
+      renderRoute({ keepScroll: true });
+      toast(
+        `${mode === 'replace' ? '已覆盖本机数据' : '已合并两边数据'}：${formatSyncSummary(summarizeSyncData(state))}`,
+        'success',
+        5000,
+      );
+      return true;
+    } catch (error) {
+      toast(`导入失败：${error.message}`, 'error', 7000);
+      return false;
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {
+      // 回退到 execCommand。
+    }
+    try {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  function syncIncomingHtml(slot, target) {
+    const source = target === 'pc' ? '手机' : '电脑';
+    return `
+      <div class="sync-slot is-ready">
+        <div class="sync-slot-head">
+          <span class="sync-pill is-ready">${icon('circle-check')}待导入</span>
+          <small>${esc(formatDateTime(slot.offeredAt))}</small>
+        </div>
+        <strong>${esc(formatSyncSummary(slot.meta))}</strong>
+        <div class="sync-actions">
+          <button class="btn btn-primary btn-sm" type="button" data-sync-action="take-merge" data-target="${target}">${icon('layers')}合并导入</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-sync-action="take-replace" data-target="${target}">覆盖本机</button>
+          <button class="btn btn-ghost btn-sm" type="button" data-sync-action="clear" data-target="${target}">忽略</button>
+        </div>
+        <p class="sync-slot-hint">合并：保留两边内容，同一题库会合并题目并采用较新的信息。覆盖：用${source}发来的数据替换本机题库、答题记录和课程地图。</p>
+      </div>
+    `;
+  }
+
+  function renderSyncPage() {
+    const head = renderPageHead({
+      eyebrow: `${icon('phone')} 局域网互传`,
+      title: '手机和电脑，扫一下就连上。',
+      desc: '电脑运行题炼本地版，手机连接同一个 Wi-Fi，扫码即可互传题库、答题记录和课程地图。数据只在当前局域网内传输，不经过云端。',
+    });
+    if (!runtime.proxy) {
+      return `${head}
+        <section class="ai-panel sync-unavailable">
+          <div class="ai-empty-state">
+            <span class="ai-empty-icon">${icon('phone')}</span>
+            <div>
+              <strong>手机同步需要在电脑上运行题炼本地版</strong>
+              <p>请在这台电脑上双击「启动题炼.bat」，打开 http://127.0.0.1:8787 ，然后进入「手机同步」开启。在线静态版不能直接监听局域网。</p>
+              <p>同步只会在你点击开启后临时启用；关闭同步或退出题炼后停止，不经过云端，也不会上传 API Key 与 AI 设置。</p>
+            </div>
+          </div>
+        </section>`;
+    }
+    return `${head}
+      <div class="sync-app" id="syncApp">
+        <div class="sync-loading">${icon('phone')}<span>正在连接电脑上的题炼本地服务…</span></div>
+      </div>`;
+  }
+
+  function attachSyncPage() {
+    const root = $('#syncApp');
+    if (!root || !runtime.proxy) return;
+    const initialToken = lanToken();
+    const mode = initialToken ? 'peer' : 'computer';
+    let token = initialToken;
+    let session = null;
+    let slots = { pc: null, phone: null };
+    let selectedAddress = '';
+    let lastHtml = '';
+    let locked = false;
+    let errorMessage = '';
+
+    function currentUrl() {
+      const addresses = Array.isArray(session?.addresses) ? session.addresses : [];
+      const address = selectedAddress || addresses[0]?.address || '';
+      if (!address || !session?.port || !token) return '';
+      return `http://${address}:${session.port}/?lan=${encodeURIComponent(token)}#/sync`;
+    }
+
+    function render() {
+      if (!root.isConnected) return;
+      const localSummary = formatSyncSummary(summarizeSyncData(state));
+      let content = '';
+
+      if (!session) {
+        content = `
+          <section class="ai-panel sync-unavailable">
+            <div class="ai-empty-state">
+              <span class="ai-empty-icon">${icon('phone')}</span>
+              <div>
+                <strong>${mode === 'peer' ? '连接已断开' : '无法连接电脑上的题炼服务'}</strong>
+                <p>${esc(errorMessage || '请确认电脑仍在运行题炼，并且手机和电脑连接的是同一个 Wi-Fi。')}</p>
+                <p>${mode === 'peer' ? '如果电脑重新开启了手机同步，请重新扫描电脑上的二维码。' : '请确认题炼本地版仍然开着，然后点击重试。'}</p>
+                <div class="sync-actions"><button class="btn btn-primary btn-sm" type="button" data-sync-action="refresh">${icon('rotate')}重试</button></div>
+              </div>
+            </div>
+          </section>`;
+      } else if (mode === 'computer' && !session.enabled) {
+        content = `
+          <section class="ai-panel sync-intro">
+            <div class="ai-panel-head">
+              <div class="ai-panel-heading">
+                <span class="ai-kicker">${icon('phone')} LAN TRANSFER</span>
+                <h2>开启手机同步</h2>
+                <p>只在需要互传时临时开启；手机和电脑都留在同一个 Wi-Fi 下即可。</p>
+              </div>
+            </div>
+            <div class="ai-panel-body">
+              <ol class="analysis-steps sync-steps">
+                <li>确认手机和电脑连接的是同一个 Wi-Fi。</li>
+                <li>点击下方按钮开启局域网服务，页面会出现二维码。</li>
+                <li>用手机相机扫码，在手机上选择「发送」或「接收」数据。</li>
+              </ol>
+              <div class="sync-callout">${icon('shield')} 只传题库、答题记录和课程地图；不会传 API Key 与 AI 设置。关闭同步或退出题炼后，局域网服务停止。</div>
+              <button class="btn btn-primary sync-start-btn" type="button" data-sync-action="start">${icon('phone')}开启手机同步</button>
+              <p class="sync-hint">${icon('info')} 首次开启时，Windows 可能会询问是否允许 Node.js 访问网络；请允许「专用网络」，否则手机无法连接。</p>
+            </div>
+          </section>`;
+      } else {
+        const addresses = Array.isArray(session.addresses) ? session.addresses : [];
+        if (!selectedAddress || !addresses.some((item) => item.address === selectedAddress)) {
+          selectedAddress = addresses[0]?.address || '';
+        }
+        const url = mode === 'computer' ? currentUrl() : '';
+        let qrHtml = '';
+        if (mode === 'computer') {
+          if (url && typeof globalThis.qrcode === 'function') {
+            try {
+              const qr = globalThis.qrcode(0, 'M');
+              qr.addData(url);
+              qr.make();
+              qrHtml = qr.createSvgTag({
+                cellSize: 5,
+                margin: 14,
+                scalable: true,
+                alt: '手机扫码打开题炼同步页',
+                title: '手机扫码',
+              });
+            } catch {
+              qrHtml = '<span class="sync-qr-error">二维码生成失败，请复制下方链接。</span>';
+            }
+          } else if (url) {
+            qrHtml = '<span class="sync-qr-error">二维码组件没有加载成功，请刷新页面后重试。</span>';
+          }
+        }
+        const connectPanel =
+          mode === 'computer'
+            ? `
+              <section class="sync-connect-panel">
+                <div class="sync-qr-card">
+                  ${
+                    url && qrHtml
+                      ? `<div class="sync-qr" role="img" aria-label="手机扫码打开题炼同步页">${qrHtml}</div>`
+                      : `<div class="sync-qr sync-qr--empty">${icon('qr')}<span>${addresses.length ? '正在生成二维码…' : '没有找到可用的局域网地址'}</span></div>`
+                  }
+                  <span class="sync-qr-caption">${icon('qr')} 手机扫码打开同步页</span>
+                </div>
+                <div class="sync-connect-copy">
+                  <span class="ai-kicker">${icon('phone')} 第 1 步 · 手机连接</span>
+                  <h2>用手机相机扫码，打开互传页</h2>
+                  <p>手机需要和电脑连接同一个 Wi-Fi。扫码后按手机页面提示「发送」或「接收」数据；也可以先在这边准备好要发送的内容。</p>
+                  ${
+                    addresses.length > 0
+                      ? `<div class="sync-address-row">
+                          <div class="field-label">局域网地址${addresses.length > 1 ? ' <small>打不开可以点另一个</small>' : ''}</div>
+                          <div class="sync-address-list">
+                            ${addresses
+                              .map(
+                                (item) =>
+                                  `<button class="sync-address-chip ${item.address === selectedAddress ? 'is-active' : ''}" type="button" data-sync-address="${esc(item.address)}" aria-pressed="${item.address === selectedAddress}">${esc(item.address)}<small>${esc(item.name)}</small></button>`,
+                              )
+                              .join('')}
+                          </div>
+                          ${url ? `<div class="sync-url-row"><code>${esc(url)}</code><button class="btn btn-ghost btn-sm" type="button" data-sync-action="copy-url">复制链接</button></div>` : ''}
+                        </div>`
+                      : `<div class="sync-callout is-warn">${icon('alert')} 没有找到可用的局域网地址。请检查电脑是否连接了 Wi-Fi 或以太网，然后关闭同步并重新开启。</div>`
+                  }
+                  <p class="sync-hint">${icon('info')} 如果手机扫码后打不开，请确认 Windows 防火墙允许 Node.js 访问「专用网络」，或换一个 Wi-Fi 后重新开启同步。</p>
+                  <div class="sync-callout">${icon('shield')} 只传题库、答题记录和课程地图；不会传 API Key 与 AI 设置。关闭同步或退出题炼后，局域网服务停止。</div>
+                  <button class="btn btn-ghost btn-sm" type="button" data-sync-action="stop">${icon('wifi-off')}关闭手机同步</button>
+                </div>
+              </section>`
+            : '';
+        const pcToPhone =
+          mode === 'computer'
+            ? `<section class="sync-transfer-card">
+                <span class="sync-card-kicker">${icon('upload')} 电脑 → 手机</span>
+                <h3>把这台电脑的学习数据发到手机</h3>
+                <p>发送后，手机页面会出现待接收的数据；在手机上选择合并或覆盖即可。</p>
+                ${
+                  slots.phone
+                    ? `<div class="sync-slot is-waiting">
+                        <div class="sync-slot-head"><span class="sync-pill is-waiting">${icon('clock')}等待手机接收</span><small>${esc(formatDateTime(slots.phone.offeredAt))}</small></div>
+                        <strong>${esc(formatSyncSummary(slots.phone.meta))}</strong>
+                        <p class="sync-slot-hint">暂存 30 分钟；接收前可以重新发送最新数据或取消。</p>
+                      </div>`
+                    : `<div class="sync-slot is-empty">还没有待发送的数据。</div>`
+                }
+                <div class="sync-actions">
+                  <button class="btn btn-primary btn-sm" type="button" data-sync-action="offer" data-target="phone">${icon('upload')}${slots.phone ? '更新待发送数据' : '发送电脑数据到手机'}</button>
+                  ${slots.phone ? `<button class="btn btn-ghost btn-sm" type="button" data-sync-action="clear" data-target="phone">取消发送</button>` : ''}
+                </div>
+              </section>`
+            : `<section class="sync-transfer-card">
+                <span class="sync-card-kicker">${icon('download')} 电脑 → 手机</span>
+                <h3>接收电脑发来的数据</h3>
+                <p>电脑端点击「发送电脑数据到手机」后，这里会出现待接收的数据。</p>
+                ${slots.phone ? syncIncomingHtml(slots.phone, 'phone') : `<div class="sync-slot is-empty">等待电脑发送数据…</div>`}
+              </section>`;
+        const phoneToPc =
+          mode === 'computer'
+            ? `<section class="sync-transfer-card">
+                <span class="sync-card-kicker">${icon('download')} 手机 → 电脑</span>
+                <h3>接收手机发来的数据</h3>
+                <p>在手机上点击「把手机数据发送到电脑」后，这里会出现待接收的数据。</p>
+                ${slots.pc ? syncIncomingHtml(slots.pc, 'pc') : `<div class="sync-slot is-empty">等待手机发送数据…</div>`}
+              </section>`
+            : `<section class="sync-transfer-card">
+                <span class="sync-card-kicker">${icon('upload')} 手机 → 电脑</span>
+                <h3>把手机上的学习数据发到电脑</h3>
+                <p>发送后，请在电脑上的这个页面确认「合并导入」或「覆盖本机」。</p>
+                ${
+                  slots.pc
+                    ? `<div class="sync-slot is-waiting">
+                        <div class="sync-slot-head"><span class="sync-pill is-waiting">${icon('clock')}等待电脑导入</span><small>${esc(formatDateTime(slots.pc.offeredAt))}</small></div>
+                        <strong>${esc(formatSyncSummary(slots.pc.meta))}</strong>
+                        <p class="sync-slot-hint">电脑确认前，这份数据会暂存在电脑本地；可以重新发送或撤回。</p>
+                      </div>`
+                    : `<div class="sync-slot is-empty">还没有发送给电脑的数据。</div>`
+                }
+                <div class="sync-actions">
+                  <button class="btn btn-primary btn-sm" type="button" data-sync-action="offer" data-target="pc">${icon('upload')}${slots.pc ? '重新发送手机数据' : '把手机数据发送到电脑'}</button>
+                  ${slots.pc ? `<button class="btn btn-ghost btn-sm" type="button" data-sync-action="clear" data-target="pc">撤回</button>` : ''}
+                </div>
+              </section>`;
+        const peerIntro =
+          mode === 'peer'
+            ? `<div class="sync-peer-banner">${icon('circle-check')} 已通过局域网连接到电脑，可以在下面接收或发送数据。</div>`
+            : '';
+        const footNote =
+          mode === 'peer'
+            ? `<p class="sync-footnote">${icon('info')} 手机上的数据保存在这个局域网地址下。以后如果想回到在线版，可以在手机端使用侧栏的「导出备份」，再到在线版使用「导入备份」。</p>`
+            : `<p class="sync-footnote">${icon('info')} 关闭手机同步或退出题炼后，待发送的暂存数据会被清空；已经导入到设备里的数据不受影响。</p>`;
+        content = `
+          ${peerIntro}
+          ${connectPanel}
+          <div class="sync-transfer-grid">
+            ${pcToPhone}
+            ${phoneToPc}
+          </div>
+          ${footNote}`;
+      }
+
+      const html = `
+        <div class="sync-topline">
+          <span class="sync-role">${mode === 'peer' ? `${icon('phone')} 手机端` : `${icon('keyboard')} 电脑端`}</span>
+          <span class="sync-local">本机数据：${esc(localSummary)}</span>
+        </div>
+        ${content}`;
+      if (html !== lastHtml) {
+        root.innerHTML = html;
+        lastHtml = html;
+      }
+    }
+
+    async function refresh() {
+      if (!root.isConnected || ui.route.name !== 'sync') return;
+      try {
+        const data = await lanApi('session', mode === 'peer' ? { token } : {});
+        if (mode === 'computer') token = data.enabled ? data.token || token : '';
+        session = data;
+        slots = data.slots || { pc: null, phone: null };
+        errorMessage = '';
+      } catch (error) {
+        session = null;
+        errorMessage = error?.message || '无法连接电脑上的题炼同步服务。';
+      }
+      if (!locked) render();
+    }
+
+    async function withLock(task) {
+      if (locked) return;
+      locked = true;
+      try {
+        await task();
+      } catch (error) {
+        toast(error?.message || '同步操作失败，请重试。', 'error', 6500);
+      } finally {
+        locked = false;
+        await refresh();
+      }
+    }
+
+    async function takeSlot(target, modeName) {
+      const response = await lanApi('take', { method: 'POST', token, body: { target } });
+      if (response.slots) slots = response.slots;
+      if (!response.payload) {
+        toast('这份数据已经被接收或已过期。', 'info');
+        return;
+      }
+      const success = applySyncPayload(response.payload, modeName);
+      if (!success) toast('导入没有成功，可以请对方重新发送后再试。', 'info', 5000);
+    }
+
+    function confirmTake(target, modeName) {
+      const source = target === 'pc' ? '手机' : '电脑';
+      const slot = target === 'pc' ? slots.pc : slots.phone;
+      const summary = slot ? formatSyncSummary(slot.meta) : '这份数据';
+      openConfirm({
+        title: modeName === 'replace' ? `用${source}数据覆盖本机？` : `合并导入${source}数据？`,
+        descHtml:
+          modeName === 'replace'
+            ? `<p>将用${source}发来的数据替换本机的题库、答题记录和课程地图：<strong>${esc(summary)}</strong>。</p><p>本机现有的题库和记录会被覆盖，且无法撤销。建议先导出备份，不放心的话可以点「稍后再试」。</p>`
+            : `<p>将把${source}发来的数据合并到本机：<strong>${esc(summary)}</strong>。</p><p>两边内容都会保留；相同题库会合并题目，并采用较新的标题、简介、课程知识点与薄弱点分析。删除操作不会在设备间同步，已删除的题库可能被另一边恢复。</p>`,
+        confirmLabel: modeName === 'replace' ? '覆盖本机' : '合并导入',
+        cancelLabel: '稍后再试',
+        tone: modeName === 'replace' ? 'danger' : 'primary',
+        iconName: modeName === 'replace' ? 'alert' : 'layers',
+        onConfirm: () => withLock(() => takeSlot(target, modeName)),
+      });
+    }
+
+    function handleAction(action, target) {
+      if (action === 'refresh') {
+        refresh();
+        return;
+      }
+      if (action === 'copy-url') {
+        const url = currentUrl();
+        if (!url) return;
+        withLock(async () => {
+          const ok = await copyTextToClipboard(url);
+          toast(ok ? '已复制同步链接' : '复制失败，请手动选择链接复制', ok ? 'success' : 'info');
+        });
+        return;
+      }
+      if (action === 'start') {
+        withLock(async () => {
+          const data = await lanApi('start', { method: 'POST' });
+          session = data;
+          token = data.token || '';
+          slots = data.slots || { pc: null, phone: null };
+          errorMessage = '';
+          toast('手机同步已开启，请用手机相机扫码。', 'success');
+        });
+        return;
+      }
+      if (action === 'stop') {
+        withLock(async () => {
+          const data = await lanApi('stop', { method: 'POST' });
+          session = data;
+          token = '';
+          slots = { pc: null, phone: null };
+          toast('已关闭手机同步', 'info');
+        });
+        return;
+      }
+      if (action === 'offer') {
+        if (!['pc', 'phone'].includes(target)) return;
+        const payload = buildSyncPayload();
+        withLock(async () => {
+          const response = await lanApi('offer', { method: 'POST', token, body: { target, payload } });
+          if (response.slots) slots = response.slots;
+          toast(
+            target === 'pc' ? '已把手机数据发送给电脑，请在电脑上确认导入。' : '已暂存电脑数据，等待手机接收。',
+            'success',
+          );
+        });
+        return;
+      }
+      if (action === 'clear') {
+        if (!['pc', 'phone'].includes(target)) return;
+        withLock(async () => {
+          const response = await lanApi('clear', { method: 'POST', token, body: { target } });
+          if (response.slots) slots = response.slots;
+          toast(target === 'pc' ? '已撤回手机发送的数据' : '已取消发送', 'info');
+        });
+        return;
+      }
+      if (action === 'take-merge') {
+        if (['pc', 'phone'].includes(target)) confirmTake(target, 'merge');
+        return;
+      }
+      if (action === 'take-replace') {
+        if (['pc', 'phone'].includes(target)) confirmTake(target, 'replace');
+      }
+    }
+
+    root.addEventListener('click', (event) => {
+      const addressButton = event.target.closest?.('[data-sync-address]');
+      if (addressButton && root.contains(addressButton)) {
+        event.preventDefault();
+        selectedAddress = addressButton.dataset.syncAddress || '';
+        render();
+        return;
+      }
+      const button = event.target.closest?.('[data-sync-action]');
+      if (!button || !root.contains(button)) return;
+      event.preventDefault();
+      handleAction(button.dataset.syncAction, button.dataset.target || '');
+    });
+
+    refresh();
+    ui.lanPollTimer = setInterval(() => {
+      if (!locked) refresh();
+    }, 1600);
   }
 
   // ============================================================
@@ -5387,7 +6034,7 @@
       }
       return { name: 'bank', bankId };
     }
-    if (['home', 'banks', 'courses', 'new', 'wrong', 'stats', 'settings'].includes(name)) return { name };
+    if (['home', 'banks', 'courses', 'new', 'wrong', 'stats', 'sync', 'settings'].includes(name)) return { name };
     return { name: 'home' };
   }
 
@@ -5409,6 +6056,10 @@
   function renderRoute({ keepScroll = false } = {}) {
     const route = parseRoute();
     ui.route = route;
+    if (ui.lanPollTimer) {
+      clearInterval(ui.lanPollTimer);
+      ui.lanPollTimer = null;
+    }
     const page = $('#page');
     if (!page) return;
     let html = '';
@@ -5434,6 +6085,9 @@
       html = renderWrongPage();
     } else if (route.name === 'stats') {
       html = renderStatsPage();
+    } else if (route.name === 'sync') {
+      html = renderSyncPage();
+      attach = attachSyncPage;
     } else if (route.name === 'settings') {
       html = renderSettingsPage();
       attach = attachSettingsPage;
@@ -5826,6 +6480,7 @@
   }
 
   async function init() {
+    captureLanTokenFromUrl();
     attachGlobalEvents();
     const loaded = loadState();
     state = loaded.state;
