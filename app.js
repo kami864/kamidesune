@@ -9,7 +9,7 @@
   const AI = globalThis.TilianAI;
   const Extractor = globalThis.TilianExtractor;
 
-  const APP_VERSION = '1.5.0';
+  const APP_VERSION = '1.6.0';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
@@ -139,6 +139,7 @@
     genProgressText: '',
     aiAnalysisBusy: new Set(),
     lanPollTimer: null,
+    calendarMonthKey: '',
     courseMapId: '',
     courseMapBusy: false,
     courseMapBusyCourse: '',
@@ -1118,6 +1119,167 @@
       entry.accuracy = entry.total ? entry.correct / entry.total : null;
     }
     return list;
+  }
+
+  function calendarMonthKey(date = new Date()) {
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}`;
+  }
+
+  function normalizeCalendarMonth(value) {
+    const match = /^(\d{4})-(\d{2})$/.exec(String(value || ''));
+    if (!match) return '';
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    if (year < 2000 || year > 2100 || month < 1 || month > 12) return '';
+    return `${year}-${pad2(month)}`;
+  }
+
+  function calendarDaySerial(date) {
+    return Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000);
+  }
+
+  function getPracticeDayMap() {
+    const map = new Map();
+    for (const attempt of state.attempts) {
+      const date = toDate(attempt.finishedAt) || toDate(attempt.startedAt);
+      if (!date) continue;
+      const key = localDayKey(date);
+      const entry = map.get(key) || { key, date, attempts: 0, questions: 0, correct: 0, durationSec: 0 };
+      entry.attempts += 1;
+      entry.questions += getAttemptTotal(attempt);
+      entry.correct += Math.min(getAttemptCorrect(attempt), getAttemptTotal(attempt));
+      entry.durationSec += Number(attempt.durationSec) || 0;
+      map.set(key, entry);
+    }
+    return map;
+  }
+
+  function getPracticeStreaks(dayMap, now = new Date()) {
+    const entries = [...dayMap.values()].sort((a, b) => calendarDaySerial(a.date) - calendarDaySerial(b.date));
+    const serials = new Set(entries.map((entry) => calendarDaySerial(entry.date)));
+    let longest = 0;
+    let run = 0;
+    let previous = null;
+    for (const entry of entries) {
+      const serial = calendarDaySerial(entry.date);
+      run = previous !== null && serial === previous + 1 ? run + 1 : 1;
+      if (run > longest) longest = run;
+      previous = serial;
+    }
+    const todaySerial = calendarDaySerial(now);
+    const activeToday = serials.has(todaySerial);
+    let current = 0;
+    let cursor = activeToday ? todaySerial : todaySerial - 1;
+    while (serials.has(cursor)) {
+      current += 1;
+      cursor -= 1;
+    }
+    let totalAttempts = 0;
+    let totalQuestions = 0;
+    for (const entry of entries) {
+      totalAttempts += entry.attempts;
+      totalQuestions += entry.questions;
+    }
+    return { current, longest, totalDays: entries.length, activeToday, totalAttempts, totalQuestions };
+  }
+
+  function calendarSummaryHtml(streaks) {
+    let hint;
+    if (streaks.totalDays === 0) hint = '完成第一次练习，就能点亮今天。';
+    else if (streaks.current > 0 && streaks.activeToday) hint = '今天已点亮，继续保持。';
+    else if (streaks.current > 0) hint = '今天还没练习，练一次就能续上。';
+    else hint = '今天练一次，重新开始连续记录。';
+    return `
+      <div class="streak-card">
+        <span class="streak-label">${icon('flame')} 当前连续练习</span>
+        <div class="streak-value">${streaks.current}<small>天</small></div>
+        <p class="streak-hint">${hint}</p>
+      </div>
+      <div class="calendar-mini-stats">
+        <div class="calendar-mini-stat"><span>最长连续</span><strong>${streaks.longest}<small>天</small></strong></div>
+        <div class="calendar-mini-stat"><span>累计练习天数</span><strong>${streaks.totalDays}<small>天</small></strong></div>
+        <div class="calendar-mini-stat"><span>累计练习次数</span><strong>${streaks.totalAttempts}<small>次</small></strong></div>
+      </div>
+    `;
+  }
+
+  function practiceCalendarCardHtml() {
+    const now = new Date();
+    const todayKey = localDayKey(now);
+    const currentKey = calendarMonthKey(now);
+    let monthKey = normalizeCalendarMonth(ui.calendarMonthKey) || currentKey;
+    if (monthKey > currentKey) monthKey = currentKey;
+    ui.calendarMonthKey = monthKey === currentKey ? '' : monthKey;
+    const [year, month] = monthKey.split('-').map(Number);
+    const dayMap = getPracticeDayMap();
+    const streaks = getPracticeStreaks(dayMap, now);
+    const firstDay = new Date(year, month - 1, 1);
+    const startOffset = (firstDay.getDay() + 6) % 7;
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const todaySerial = calendarDaySerial(now);
+    const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+    const cells = [];
+    for (let index = 0; index < startOffset; index += 1) {
+      cells.push('<div class="calendar-day is-blank" aria-hidden="true"></div>');
+    }
+    for (let day = 1; day <= daysInMonth; day += 1) {
+      const date = new Date(year, month - 1, day, 12);
+      const key = localDayKey(date);
+      const entry = dayMap.get(key);
+      const attempts = entry?.attempts || 0;
+      const serial = calendarDaySerial(date);
+      const isToday = key === todayKey;
+      const isFuture = serial > todaySerial;
+      const level = attempts >= 5 ? 4 : attempts >= 3 ? 3 : attempts >= 2 ? 2 : attempts ? 1 : 0;
+      const classes = ['calendar-day'];
+      if (attempts) classes.push('is-active', `level-${level}`);
+      if (isToday) classes.push('is-today');
+      if (isFuture) classes.push('is-future');
+      const accuracy = attempts && entry.questions ? entry.correct / entry.questions : null;
+      const title = attempts
+        ? `${year}年${month}月${day}日 · 练习 ${attempts} 次 · 共 ${entry.questions} 题 · 正确率 ${formatPercent(accuracy)}`
+        : `${year}年${month}月${day}日 · 没有练习记录`;
+      cells.push(`
+        <div class="${classes.join(' ')}" title="${esc(title)}" aria-label="${esc(title)}">
+          <span class="calendar-day-num">${day}</span>
+          ${attempts ? `<span class="calendar-day-count">${attempts} 次</span>` : ''}
+        </div>`);
+    }
+    while (cells.length < 42) cells.push('<div class="calendar-day is-blank" aria-hidden="true"></div>');
+    const isCurrent = monthKey === currentKey;
+    return `
+      <section class="chart-card calendar-card" id="practiceCalendar" aria-label="练习日历">
+        <div class="calendar-layout">
+          <aside class="calendar-summary" aria-label="连续练习统计">
+            ${calendarSummaryHtml(streaks)}
+          </aside>
+          <div class="calendar-main">
+            <div class="calendar-toolbar">
+              <div>
+                <div class="calendar-title">${icon('calendar')} ${year} 年 ${month} 月</div>
+                <div class="calendar-sub">有练习的日期会被点亮，数字是当天完成的练习次数。</div>
+              </div>
+              <div class="calendar-nav">
+                ${isCurrent ? '' : '<button class="calendar-today-btn" type="button" data-action="calendar-today">回到本月</button>'}
+                <button class="calendar-nav-btn" type="button" data-action="calendar-prev" aria-label="上个月" title="上个月">${icon('arrow-left')}</button>
+                <button class="calendar-nav-btn" type="button" data-action="calendar-next" aria-label="下个月" title="下个月" ${isCurrent ? 'disabled' : ''}>${icon('arrow-right')}</button>
+              </div>
+            </div>
+            <div class="calendar-weekdays" aria-hidden="true">${weekdays.map((day) => `<span>${day}</span>`).join('')}</div>
+            <div class="calendar-grid">${cells.join('')}</div>
+            <div class="calendar-legend">
+              <span>练习次数</span>
+              <span class="calendar-legend-item"><i class="calendar-swatch level-1"></i>1 次</span>
+              <span class="calendar-legend-item"><i class="calendar-swatch level-2"></i>2 次</span>
+              <span class="calendar-legend-item"><i class="calendar-swatch level-3"></i>3-4 次</span>
+              <span class="calendar-legend-item"><i class="calendar-swatch level-4"></i>5 次+</span>
+              <span class="calendar-legend-today"><i></i>今天</span>
+            </div>
+            <p class="calendar-note">${icon('info')} 连续天数按自然日计算；今天还没练习时，当前连续保留到昨天。未完成的练习不计入。</p>
+          </div>
+        </div>
+      </section>
+    `;
   }
 
   function getRecentAttempts(limit = 6) {
@@ -5035,17 +5197,18 @@
 
   function renderStatsPage() {
     const stats = getGlobalStats();
+    const calendarCard = practiceCalendarCardHtml();
     const head = renderPageHead({
       eyebrow: `${icon('chart')} 数据统计`,
       title: '数据统计',
-      desc: '用数据找到最值得花时间的那道题。正确率、错误率与趋势都来自你的每一次真实作答。',
+      desc: '用数据找到最值得花时间的那道题。正确率、错误率、练习日历与连续天数都来自你的真实作答。',
     });
 
     if (!stats.attempts) {
       const action = state.banks.length
         ? `<a class="btn btn-primary" href="#/banks">${icon('play')}去题库开始练习</a>`
         : `<a class="btn btn-primary" href="#/new">${icon('plus')}新建题库</a>`;
-      return `${head}${emptyStateHtml({
+      return `${head}${calendarCard}${emptyStateHtml({
         iconName: 'chart',
         title: '还没有学习数据',
         text: '完成一次测验后，这里会生成你的专属学习报告：错误率趋势、题型表现和最需要巩固的题目。',
@@ -5188,6 +5351,7 @@
     return `
       ${head}
       ${statCards}
+      ${calendarCard}
       <div class="chart-grid">
         ${trendCard}
         ${typeCard}
@@ -6272,6 +6436,23 @@
       case 'delete-bank':
         openDeleteBank(actionTarget.dataset.bank);
         break;
+      case 'calendar-prev':
+      case 'calendar-next':
+      case 'calendar-today': {
+        const now = new Date();
+        const currentKey = calendarMonthKey(now);
+        let targetKey = currentKey;
+        if (action !== 'calendar-today') {
+          const base = normalizeCalendarMonth(ui.calendarMonthKey) || currentKey;
+          const [year, month] = base.split('-').map(Number);
+          const next = new Date(year, month - 1 + (action === 'calendar-next' ? 1 : -1), 1);
+          if (next.getFullYear() >= 2000) targetKey = calendarMonthKey(next);
+          if (targetKey > currentKey) targetKey = currentKey;
+        }
+        ui.calendarMonthKey = targetKey === currentKey ? '' : targetKey;
+        renderRoute({ keepScroll: true });
+        break;
+      }
       case 'reset-stats':
         openResetStatsConfirm();
         break;
