@@ -10,7 +10,7 @@
   const Extractor = globalThis.TilianExtractor;
   const QuestionParser = globalThis.TilianQuestionParser;
 
-  const APP_VERSION = '1.8.0';
+  const APP_VERSION = '1.8.1';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
@@ -121,6 +121,18 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.8.1',
+      date: '2026-12-29',
+      title: '题单集中答案区识别修复',
+      summary: '修复上传习题集时，选择题答案集中在底部按题号排列却无法识别的问题。',
+      items: [
+        '题单原题导入支持集中答案区：可以读取「1-10 ABBAD ADCAB，11-20 …」这种题号范围 + 答案串，并把答案按题号精确对回每道选择题。',
+        '支持「答案：」下面用「1．答案：……」「2答案：……」逐题列出的简答 / 材料分析题答案；小问（1）（2）保留在同一道题中。',
+        '兼容全角选项字母、无空格连排或空格分隔的选项（如 A．甲B．乙、A 甲 B 乙）；Word 表格里的 11．7% 等数值不会再被误认为新的题号。',
+        '选择题如果只有嵌入图片作为选项、没有可提取文字，会跳过该题并给出提示，不会误导入成填空题；目前不做 OCR。',
+      ],
+    },
     {
       version: '1.8.0',
       date: '2026-12-29',

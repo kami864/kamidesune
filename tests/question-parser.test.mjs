@@ -143,6 +143,85 @@ check(parsedNotes.recognized === false && parsedNotes.total === 0, '没有答案
 const prose = 'TCP 是一种面向连接的协议。它通过三次握手建立连接。UDP 不保证可靠性。';
 check(Parser.parseQuestionBank(prose).recognized === false, '普通说明文字不会被当成题库');
 
+console.log('5. 集中答案区与简答题小问');
+const centralized = `选 择 题
+1．第一道题的正确答案是（ ）
+A．甲B．乙C．丙D．丁
+2．第二道题的正确答案是（ ）
+A 甲 B 乙 C 丙 D 丁
+3．第三道题的正确答案是（ ）
+Ａ．甲　Ｂ．乙　Ｃ．丙　Ｄ．丁
+4．第四道题的正确答案是（ ）
+A．甲 B．乙 C．丙 D．丁
+1-2 BC，3-4 AD
+简 答 题
+1．关于第一个简答题：
+（1）小问一是什么？
+（2）小问二是什么？
+2．第二个简答题。
+答案：
+1．答案：（1）第一个要点。
+（2）第二个补充。
+2答案：第二个简答题的参考答案。`;
+const parsedCentralized = Parser.parseQuestionBank(centralized);
+check(parsedCentralized.recognized && parsedCentralized.total === 6, '集中答案区可以还原选择题与简答题');
+check(
+  parsedCentralized.counts.single === 4 && parsedCentralized.counts.essay === 2 && parsedCentralized.counts.fill === 0,
+  '底部按题号对应的答案能正确套回各选择题',
+  JSON.stringify(parsedCentralized.counts),
+);
+check(parsedCentralized.skipped === 0, '有集中答案区时不会再把题目判成缺少答案');
+check(
+  parsedCentralized.questions.slice(0, 4).map((question) => question.answer).join(',') === '1,2,0,3',
+  '范围答案串按 1-2 BC、3-4 AD 正确映射',
+);
+check(
+  parsedCentralized.questions.slice(0, 4).every((question) => question.options?.join('|') === '甲|乙|丙|丁'),
+  '全角选项、无空格连排选项和空格分隔选项均可识别',
+);
+check(
+  parsedCentralized.questions[3].stem === '第四道题的正确答案是（ ）',
+  '集中答案行不会被当成题目内容或选项',
+);
+const shortEssays = parsedCentralized.questions.filter((question) => question.type === 'essay');
+check(shortEssays.length === 2, '简答题中的（1）（2）仍是小问，不会被拆成新题');
+check(
+  shortEssays[0].stem.includes('（1）小问一是什么？') && shortEssays[0].stem.includes('（2）小问二是什么？'),
+  '简答题题干保留全部小问',
+);
+check(
+  shortEssays[0].answer.includes('第一个要点') && shortEssays[0].answer.includes('第二个补充') && !shortEssays[0].answer.includes('第二道题'),
+  '简答题底部答案按题号合并对应的小问答案',
+);
+check(shortEssays[1].answer === '第二个简答题的参考答案。', '无编号点的「2答案：」也能对应到第 2 题');
+check(
+  shortEssays.every((question) => Array.isArray(question.keywords) && question.keywords.length > 0),
+  '集中答案还原的大题也会生成关键词评分点',
+);
+const spacedHeading = '选 择 题\n1．没有选项的题目（ ）\n答案：B';
+const parsedMissingOptions = Parser.parseQuestionBank(spacedHeading);
+check(parsedMissingOptions.total === 0 && parsedMissingOptions.skipped === 1, '只有图片、没有可读选项的选择题会跳过而不是变成填空题');
+check(parsedMissingOptions.warnings.some((warning) => warning.includes('选择题缺少有效选项')), '缺少选项时给出可读提示');
+
+console.log('6. Word 表格中的小数百分比不当作题号');
+const withTable = `选 择 题
+1．下表是某资料：
+国家
+11．7%
+12．8%
+8．5%
+上述材料表明（ ）
+①材料一②材料二
+A．甲 B．乙 C．丙 D．丁
+答案：C`;
+const parsedWithTable = Parser.parseQuestionBank(withTable);
+check(parsedWithTable.total === 1 && parsedWithTable.counts.single === 1 && parsedWithTable.skipped === 0, '表格里的 11．7% 等数值不会生成假题目或导致原题被跳过');
+check(
+  parsedWithTable.questions[0]?.stem.includes('11．7%') && parsedWithTable.questions[0]?.stem.includes('12．8%') && parsedWithTable.questions[0]?.stem.includes('上述材料表明'),
+  '表格文字仍保留在当前题干中',
+);
+check(parsedWithTable.questions[0]?.answer === 2 && parsedWithTable.questions[0]?.options?.join('|') === '甲|乙|丙|丁', '含表格的题目选项与答案仍能正确解析');
+
 console.log('');
 if (failures) {
   console.error(`共 ${failures} 项失败。`);

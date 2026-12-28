@@ -57,7 +57,7 @@
   // 题型与分值
   // ------------------------------------------------------------
   function typeHintFromText(text) {
-    const value = String(text || '');
+    const value = String(text || '').replace(/\s+/g, '');
     if (/多选|多项|不定项/.test(value)) return 'multi';
     if (/单选|单项/.test(value)) return 'single';
     if (/判断/.test(value)) return 'judge';
@@ -106,7 +106,7 @@
   const SECTION_HEAD_RE =
     /^(?:第\s*[一二三四五六七八九十\d]+\s*(?:部分|大题|节)\s*[：:、.]?\s*|[一二三四五六七八九十]+\s*[、.．]\s*|[（(][一二三四五六七八九十]+[)）]\s*)(.{0,36})$/;
   const BARE_SECTION_RE =
-    /^(?:(?:单项选择|单选|多项选择|多选|不定项选择|判断|填空|简答|论述|问答|主观|材料分析|综合|计算|写作|作文|翻译)题?)(?:\s*[（(].*)?$/;
+    /^(?:(?:单项选择|单选|多项选择|多选|不定项选择|选择|判断|填空|简答|论述|问答|主观|材料分析|综合|计算|写作|作文|翻译)题?)(?:\s*[（(].*)?$/;
 
   function detectSectionLine(line) {
     if (!line || line.length > 80) return null;
@@ -115,7 +115,7 @@
     let head = '';
     const matched = line.match(SECTION_HEAD_RE);
     if (matched) head = matched[1];
-    else if (BARE_SECTION_RE.test(line)) head = line;
+    else if (BARE_SECTION_RE.test(line) || BARE_SECTION_RE.test(line.replace(/\s+/g, ''))) head = line;
     if (!head) return null;
     const type = typeHintFromText(head);
     if (!type) return null;
@@ -177,24 +177,76 @@
   // ------------------------------------------------------------
   function parseQuestionStart(line) {
     const patterns = [
-      /^(?:第\s*)?(\d{1,4})\s*[.、．)）]\s*(.+)$/,
-      /^[（(]\s*(\d{1,4})\s*[)）]\s*(.+)$/,
-      /^[【\[]\s*(\d{1,4})\s*[】\]]\s*(.+)$/,
+      { re: /^(?:第\s*)?(\d{1,4})\s*[.、．)）]\s*(.+)$/, style: 'plain' },
+      { re: /^[（(]\s*(\d{1,4})\s*[)）]\s*(.+)$/, style: 'paren' },
+      { re: /^[【\[]\s*(\d{1,4})\s*[】\]]\s*(.+)$/, style: 'bracket' },
     ];
     for (const pattern of patterns) {
-      const match = line.match(pattern);
+      const match = line.match(pattern.re);
       if (!match) continue;
       const content = cleanLine(match[2]);
       if (!content) continue;
-      return { number: Number(match[1]), content };
+      // Word 表格里的「11．7%」「8．5%」等数值不是题号，避免被误拆成新题。
+      if (/^\d+(?:[.,]\d+)*\s*[%％]?[。.]?$/.test(content)) continue;
+      return { number: Number(match[1]), content, style: pattern.style };
     }
     return null;
   }
 
   // ------------------------------------------------------------
+  // 集中答案区：题号范围 + 答案串，或「答案：」下面的编号答案
+  // ------------------------------------------------------------
+  function parseAnswerKeyLine(line) {
+    const text = String(line || '').normalize('NFKC').trim();
+    if (!text) return null;
+    const rangeRe = /(\d{1,4})\s*[-~～—–至]\s*(\d{1,4})/g;
+    const ranges = [...text.matchAll(rangeRe)];
+    if (!ranges.length) return null;
+    const answerMap = new Map();
+    for (let i = 0; i < ranges.length; i += 1) {
+      const match = ranges[i];
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end - start > 200) return null;
+      const next = ranges[i + 1];
+      const chunk = text.slice(match.index + match[0].length, next ? next.index : text.length);
+      const letters = chunk.replace(/[\s,，;；、.．:：。]/g, '');
+      if (!/^[A-Fa-f]+$/.test(letters) || letters.length !== end - start + 1) return null;
+      for (let offset = 0; offset < letters.length; offset += 1) {
+        answerMap.set(start + offset, letters[offset].toUpperCase());
+      }
+    }
+    return answerMap.size ? answerMap : null;
+  }
+
+  function parseAnswerEntryStart(line) {
+    const match = String(line || '').match(
+      /^(\d{1,4})\s*[.．、]?\s*(?:参考答案|正确答案|标准答案|答案)\s*[：:]?\s*(.*)$/,
+    );
+    if (!match) return null;
+    return { number: Number(match[1]), content: match[2].trim() };
+  }
+
+  function isStandaloneAnswerHeading(line) {
+    return /^(?:[【\[]\s*)?(?:参考答案|正确答案|标准答案|答案)(?:\s*[】\]])?\s*[：:]?\s*$/.test(
+      String(line || ''),
+    );
+  }
+
+  function looksLikeNumberedAnswerBlock(lines, startIndex) {
+    for (let index = startIndex; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (!line) continue;
+      return Boolean(parseAnswerEntryStart(line));
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------
   // 选项：支持一行一个，也支持 A. … B. … 挤在一行
   // ------------------------------------------------------------
-  const OPTION_MARKER_RE = /(^|[\s,;，；。])([A-Fa-fＡ-Ｆａ-ｆ])\s*[.．、:：)）]\s*/g;
+  // 选项字母前允许是中文、空白或标点；A~F 后紧跟的分隔符用于识别连排选项。
+  const OPTION_MARKER_RE = /(^|[^A-Za-z0-9])([A-Fa-fＡ-Ｆａ-ｆ])(?:\s*[.．、:：)）]\s*|\s+)/g;
 
   function matchOptionSegments(text) {
     const source = String(text || '');
@@ -224,7 +276,7 @@
     if (matches.length === 1 && matches[0].markerStart > 0) return null;
     const segments = matches
       .map((item, index) => {
-        const end = index + 1 < matches.length ? matches[index + 1].matchIndex : source.length;
+        const end = index + 1 < matches.length ? matches[index + 1].markerStart : source.length;
         return cleanLine(source.slice(item.contentStart, end));
       })
       .filter(Boolean);
@@ -595,32 +647,63 @@
 
     const lines = source.split('\n');
     let current = null;
+    let sectionQuestions = [];
+    let sectionAnswerMap = new Map();
+    let answerBlock = null;
     let sectionType = '';
     let sectionScore = 0;
     let lastNumber = 0;
-    let blankBefore = true;
     let skipped = 0;
     let truncated = false;
 
-    const flush = () => {
+    const stashCurrent = () => {
       if (!current) return;
-      if (questions.length >= MAX_QUESTIONS) {
-        truncated = true;
-        current = null;
-        return;
-      }
-      const built = buildQuestion(current, current.sectionType, current.sectionScore);
-      if (built.question) {
-        questions.push(built.question);
-        counts[built.question.type] += 1;
-        if (built.scoringWarning) {
-          pushWarning(`第 ${current.number} 题${built.scoringWarning}。`);
-        }
-      } else {
-        skipped += 1;
-        pushWarning(`第 ${current.number} 题${built.error || '格式不完整'}，已跳过。`);
-      }
+      sectionQuestions.push(current);
       current = null;
+    };
+
+    const finishAnswerEntry = () => {
+      if (!answerBlock?.current) return;
+      const text = answerBlock.current.lines.map((item) => item.trim()).filter(Boolean).join(' ').trim();
+      if (text) sectionAnswerMap.set(answerBlock.current.number, text);
+      answerBlock.current = null;
+    };
+
+    const finishAnswerBlock = () => {
+      if (!answerBlock) return;
+      finishAnswerEntry();
+      answerBlock = null;
+    };
+
+    const commitSection = () => {
+      finishAnswerBlock();
+      stashCurrent();
+      let scoringFallbackCount = 0;
+      for (const raw of sectionQuestions) {
+        if (questions.length >= MAX_QUESTIONS) {
+          truncated = true;
+          break;
+        }
+        if (!raw.answerLines.length && sectionAnswerMap.has(raw.number)) {
+          raw.answerLines.push(sectionAnswerMap.get(raw.number));
+        }
+        const built = buildQuestion(raw, raw.sectionType, raw.sectionScore);
+        if (built.question) {
+          questions.push(built.question);
+          counts[built.question.type] += 1;
+          if (built.scoringWarning) {
+            scoringFallbackCount += 1;
+          }
+        } else {
+          skipped += 1;
+          pushWarning(`第 ${raw.number} 题${built.error || '格式不完整'}，已跳过。`);
+        }
+      }
+      if (scoringFallbackCount > 0) {
+        pushWarning(`有 ${scoringFallbackCount} 道大题未提供评分关键词，已按参考答案拆分评分点。`);
+      }
+      sectionQuestions = [];
+      sectionAnswerMap = new Map();
     };
 
     const canStartNew = (start, line) => {
@@ -673,43 +756,75 @@
 
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index];
-      if (!line) {
-        blankBefore = true;
+      if (!line) continue;
+
+      // 正在解析「答案：」下面的编号答案区。
+      if (answerBlock) {
+        const nextSection = detectSectionLine(line);
+        if (nextSection) {
+          finishAnswerBlock();
+          commitSection();
+          sectionType = nextSection.type;
+          sectionScore = nextSection.score;
+          lastNumber = 0;
+          continue;
+        }
+        const entry = parseAnswerEntryStart(line);
+        if (entry) {
+          finishAnswerEntry();
+          answerBlock.current = { number: entry.number, lines: entry.content ? [entry.content] : [] };
+          continue;
+        }
+        if (answerBlock.current) answerBlock.current.lines.push(line);
         continue;
       }
 
       const section = detectSectionLine(line);
       if (section) {
-        flush();
+        commitSection();
         sectionType = section.type;
         sectionScore = section.score;
         lastNumber = 0;
-        blankBefore = false;
         continue;
       }
 
       const typeLine = detectTypeLine(line);
       if (typeLine) {
-        flush();
+        commitSection();
         sectionType = typeLine.type;
         sectionScore = 0;
         lastNumber = 0;
-        blankBefore = false;
+        continue;
+      }
+
+      // 选择题集中答案：1-10 ABBAD ADCAB，11-20 DDACB ...
+      const answerKey = parseAnswerKeyLine(line);
+      if (answerKey) {
+        stashCurrent();
+        for (const [number, answer] of answerKey) sectionAnswerMap.set(number, answer);
+        continue;
+      }
+
+      // 简答题 / 大题集中答案：先出现单独一行「答案：」，下面是「1．答案：……」的编号条目。
+      if (isStandaloneAnswerHeading(line) && looksLikeNumberedAnswerBlock(lines, index + 1)) {
+        stashCurrent();
+        answerBlock = { current: null };
         continue;
       }
 
       const start = parseQuestionStart(line);
       if (start) {
-        if (!canStartNew(start, line)) {
+        const essayContext = current && (current.sectionType === 'essay' || current.embeddedHint === 'essay');
+        // 简答题中的「（1）（2）」是题目小问，不是新的题目。
+        if (essayContext && start.style !== 'plain') {
           appendToCurrent(line);
-          blankBefore = false;
           continue;
         }
-        flush();
-        if (questions.length >= MAX_QUESTIONS) {
-          truncated = true;
-          break;
+        if (!canStartNew(start, line)) {
+          appendToCurrent(line);
+          continue;
         }
+        stashCurrent();
         const { stem, options } = splitInlineOptions(start.content);
         current = {
           number: start.number,
@@ -725,19 +840,14 @@
           sectionScore,
         };
         lastNumber = start.number;
-        blankBefore = false;
         continue;
       }
 
-      if (!current) {
-        blankBefore = false;
-        continue;
-      }
+      if (!current) continue;
 
       const marker = parseMarkerLine(line);
       if (marker) {
         applyMarker(marker);
-        blankBefore = false;
         continue;
       }
 
@@ -749,7 +859,6 @@
           const expectedLetter = String.fromCharCode(65 + current.options.length);
           if (optionParsed.letters[0] !== expectedLetter) {
             appendToCurrent(line);
-            blankBefore = false;
             continue;
           }
           if (optionParsed.markerStart > 0 && current.state === 'stem') {
@@ -758,16 +867,14 @@
           }
           current.options.push(...optionParsed.segments);
           current.state = 'options';
-          blankBefore = false;
           continue;
         }
       }
 
       appendToCurrent(line);
-      blankBefore = false;
     }
 
-    flush();
+    commitSection();
     if (truncated) {
       pushWarning(`题单超过 ${MAX_QUESTIONS} 道，只保留了前 ${questions.length} 道。`);
     }
