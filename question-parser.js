@@ -16,6 +16,9 @@
   };
   const MAX_QUESTIONS = 500;
   const MAX_QUESTION_FIGURES = 4;
+  const MAX_QUESTION_FORMULAS = 80;
+  const MAX_FORMULA_DATA_URL_CHARS = 1200000;
+  const MAX_QUESTION_FORMULA_CHARS = 5000000;
   const MAX_WARNINGS = 12;
 
   function emptyCounts() {
@@ -41,6 +44,23 @@
       .trim();
   }
 
+  function protectFormulaMarkers(text) {
+    const markers = [];
+    const protectedText = String(text || '').replace(
+      /\[\[题炼公式:\d+(?:\|[\d.]+\|[\d.]+)?\]\]/g,
+      (marker) => {
+        const index = markers.push(marker) - 1;
+        return `\uE000${index}\uE001`;
+      },
+    );
+    return {
+      text: protectedText,
+      restore(value) {
+        return String(value || '').replace(/\uE000(\d+)\uE001/g, (all, rawIndex) => markers[Number(rawIndex)] ?? all);
+      },
+    };
+  }
+
   function normalizeKey(value) {
     return String(value || '')
       .normalize('NFKC')
@@ -63,7 +83,7 @@
     if (/单选|单项/.test(value)) return 'single';
     if (/判断/.test(value)) return 'judge';
     if (/填空/.test(value)) return 'fill';
-    if (/简答|论述|问答|主观|材料分析|综合题|计算题|计算分析|分析题|证明题|写作|作文|翻译|大题/.test(value)) return 'essay';
+    if (/简答|解答|求解|论述|问答|主观|材料分析|综合题|计算题|计算分析|分析题|证明题|写作|作文|翻译|大题/.test(value)) return 'essay';
     if (/选择/.test(value)) return 'choice';
     return '';
   }
@@ -107,7 +127,7 @@
   const SECTION_HEAD_RE =
     /^(?:第\s*[一二三四五六七八九十\d]+\s*(?:部分|大题|节)\s*[：:、.]?\s*|[一二三四五六七八九十]+\s*[、.．]\s*|[（(][一二三四五六七八九十]+[)）]\s*)(.{0,36})$/;
   const BARE_SECTION_RE =
-    /^(?:(?:单项选择|单选|多项选择|多选|不定项选择|选择|判断|填空|简答|论述|问答|主观|材料分析|综合|计算|写作|作文|翻译)题?)(?:\s*[（(].*)?$/;
+    /^(?:(?:单项选择|单选|多项选择|多选|不定项选择|选择|判断|填空|简答|解答|求解|论述|问答|主观|材料分析|综合|计算|写作|作文|翻译)题?)(?:\s*[（(].*)?$/;
 
   function detectSectionLine(line) {
     if (!line || line.length > 80) return null;
@@ -348,8 +368,10 @@
   }
 
   function splitFillAnswers(text) {
-    const pieces = String(text || '')
+    const protectedText = protectFormulaMarkers(text);
+    const pieces = protectedText.text
       .split(/\n|[；;|]|(?:\s*或\s*)/)
+      .map((item) => protectedText.restore(item))
       .map((item) => cleanLine(item).replace(/^[：:]\s*/, ''))
       .filter(Boolean);
     return [...new Set(pieces)].slice(0, 8);
@@ -487,8 +509,9 @@
       const cleaned = cleanKeyword(value);
       if (cleaned) pieces.push(cleaned);
     };
-    for (const chunk of String(text || '').split(/\n|｜|\||→|->|。|！|？|!|\?|；|;/)) {
-      for (const part of chunk.split(/[，,]/)) push(part);
+    const protectedText = protectFormulaMarkers(text);
+    for (const chunk of protectedText.text.split(/\n|｜|\||→|->|。|！|？|!|\?|；|;/)) {
+      for (const part of chunk.split(/[，,]/)) push(protectedText.restore(part));
     }
     return pieces;
   }
@@ -532,6 +555,56 @@
     return /(?:判断|判断题)/.test(stem) || /[（(]\s*[)）]\s*$/.test(stem);
   }
 
+  function applyInlineFormulas(question, formulaRegistry) {
+    if (!question) return question;
+    const registry = formulaRegistry instanceof Map ? formulaRegistry : new Map();
+    const formulas = [];
+    const keys = new Map();
+    let totalChars = 0;
+    const replace = (value) =>
+      String(value ?? '').replace(/\[\[题炼公式:(\d+)(?:\|([\d.]+)\|([\d.]+))?\]\]/g, (all, rawId, rawWidth, rawHeight) => {
+        const id = Number(rawId);
+        const entry = registry.get(id);
+        if (!entry) return '';
+        const markerWidth = Number(rawWidth);
+        const markerHeight = Number(rawHeight);
+        const width = Math.max(
+          4,
+          Math.min(1200, Number.isFinite(markerWidth) && markerWidth > 0 ? markerWidth : Number(entry.width) || 160),
+        );
+        const height = Math.max(
+          4,
+          Math.min(1200, Number.isFinite(markerHeight) && markerHeight > 0 ? markerHeight : Number(entry.height) || 40),
+        );
+        const source = String(entry.dataUrl || '');
+        if (!/^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(source)) return '';
+        if (source.length > MAX_FORMULA_DATA_URL_CHARS) return '';
+        const key = `${source}|${width}|${height}`;
+        if (keys.has(key)) return `[[公式:${keys.get(key)}]]`;
+        if (formulas.length >= MAX_QUESTION_FORMULAS || totalChars + source.length > MAX_QUESTION_FORMULA_CHARS) return '';
+        const index = formulas.length;
+        formulas.push({ dataUrl: source, width, height, alt: '公式' });
+        keys.set(key, index);
+        totalChars += source.length;
+        return `[[公式:${index}]]`;
+      });
+
+    question.stem = replace(question.stem);
+    if (Array.isArray(question.options)) question.options = question.options.map(replace);
+    if (Array.isArray(question.answer)) question.answer = question.answer.map(replace);
+    else if (typeof question.answer === 'string') question.answer = replace(question.answer);
+    if (typeof question.explanation === 'string') question.explanation = replace(question.explanation);
+    if (Array.isArray(question.keywords)) {
+      for (const keyword of question.keywords) {
+        if (!keyword || typeof keyword !== 'object') continue;
+        if (typeof keyword.text === 'string') keyword.text = replace(keyword.text);
+        if (Array.isArray(keyword.alternatives)) keyword.alternatives = keyword.alternatives.map(replace);
+      }
+    }
+    if (formulas.length) question.formulas = formulas;
+    return question;
+  }
+
   function isScoringStepLine(line) {
     return (
       /[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]/.test(line) ||
@@ -548,7 +621,7 @@
     );
   }
 
-  function buildQuestion(current, sectionType, sectionScore) {
+  function buildQuestion(current, sectionType, sectionScore, formulaRegistry) {
     const stem = cleanLine(current.stemLines.join(' '));
     if (!stem) return { error: '缺少题干' };
     const answerText = current.answerLines.join(' ').trim();
@@ -642,7 +715,7 @@
         explanation: explanation || (scoringText ? `评分参考：${truncate(scoringText, 500)}` : '暂无解析。'),
       };
       if (figures.length) question.figures = figures;
-      return { question, scoringWarning };
+      return { question: applyInlineFormulas(question, formulaRegistry), scoringWarning };
     }
 
     const question = {
@@ -653,7 +726,532 @@
     };
     if (type === 'single' || type === 'multi') question.options = options.slice(0, 6);
     if (figures.length) question.figures = figures;
-    return { question, scoringWarning: '' };
+    return { question: applyInlineFormulas(question, formulaRegistry), scoringWarning: '' };
+  }
+
+  function stripUnderlineMarkers(value) {
+    return String(value ?? '').replace(/\[\[u\]\]|\[\[\/u\]\]/g, '');
+  }
+
+  function splitExamSections(lines) {
+    const sections = [];
+    let preamble = [];
+    let current = null;
+    for (const rawLine of lines) {
+      const line = stripUnderlineMarkers(rawLine);
+      const section = detectSectionLine(line);
+      if (section) {
+        current = { heading: line, type: section.type, lines: [] };
+        sections.push(current);
+        continue;
+      }
+      if (current) current.lines.push(rawLine);
+      else preamble.push(rawLine);
+    }
+    return { preamble, sections };
+  }
+
+  function extractUnderlinedAnswer(line) {
+    const start = line.indexOf('[[u]]');
+    const closing = line.lastIndexOf('[[/u]]');
+    if (start < 0 || closing < start) return null;
+    const end = closing + '[[/u]]'.length;
+    const span = line
+      .slice(start, end)
+      .replace(/\[\[u\]\]|\[\[\/u\]\]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^[\s，,。；;：:、]+|[\s，,。；;：:、]+$/g, '');
+    if (!span) return null;
+    return { start, end, answer: span };
+  }
+
+  function splitEmbeddedChoiceOptions(line) {
+    const source = cleanLine(line);
+    const markerRe = /(?<![A-Za-z0-9])(?:[（(]\s*([A-Fa-f])\s*[)）]|([A-Fa-f])\s*[.．、:：)）])\s*/g;
+    const matches = [];
+    let match;
+    while ((match = markerRe.exec(source))) matches.push({ index: match.index, contentStart: markerRe.lastIndex });
+    if (!matches.length) return [];
+    return matches
+      .map((item, index) => cleanLine(source.slice(item.contentStart, index + 1 < matches.length ? matches[index + 1].index : source.length)))
+      .filter(Boolean);
+  }
+
+  function preprocessEmbeddedAnswerExam(source) {
+    if (!source.includes('[[u]]')) return null;
+    const lines = source.split('\n');
+    const { preamble, sections } = splitExamSections(lines);
+    const output = [...preamble.map(stripUnderlineMarkers)];
+    let warnings = [];
+    let changed = false;
+
+    for (const section of sections) {
+      output.push(section.heading);
+      if (section.type === 'single' || section.type === 'multi' || section.type === 'choice') {
+        let pendingAnswer = '';
+        let haveQuestion = false;
+        let optionSegments = [];
+        const flush = () => {
+          if (!haveQuestion) return;
+          for (let index = 0; index < Math.min(6, optionSegments.length); index += 1) {
+            output.push(`${String.fromCharCode(65 + index)}．${optionSegments[index]}`);
+          }
+          if (pendingAnswer) {
+            output.push(`答案：${pendingAnswer}`);
+            pendingAnswer = '';
+          }
+          optionSegments = [];
+          haveQuestion = false;
+        };
+        for (const rawLine of section.lines) {
+          const line = stripUnderlineMarkers(rawLine);
+          if (!line) continue;
+          const start = parseQuestionStart(line);
+          if (start) {
+            flush();
+            haveQuestion = true;
+            const answerMatch = start.content.match(/[（(]\s*([A-Fa-f])\s*[)）]/);
+            if (answerMatch) {
+              pendingAnswer = answerMatch[1].toUpperCase();
+              output.push(`${start.number}．${start.content.replace(answerMatch[0], '（ ）')}`);
+              changed = true;
+            } else {
+              output.push(line);
+            }
+            continue;
+          }
+          if (!haveQuestion) continue;
+          const segments = splitEmbeddedChoiceOptions(line);
+          if (segments.length) optionSegments.push(...segments);
+          else if (optionSegments.length && !/^答案[：:]/.test(line)) {
+            optionSegments[optionSegments.length - 1] = `${optionSegments[optionSegments.length - 1]} ${line}`.trim();
+          }
+        }
+        flush();
+        continue;
+      }
+      if (section.type === 'fill') {
+        for (const rawLine of section.lines) {
+          const line = stripUnderlineMarkers(rawLine);
+          if (!parseQuestionStart(line)) {
+            output.push(line);
+            continue;
+          }
+          const underlined = extractUnderlinedAnswer(rawLine);
+          if (!underlined) {
+            output.push(line);
+            continue;
+          }
+          const prefix = rawLine.slice(0, underlined.start);
+          const suffix = rawLine.slice(underlined.end);
+          const stem = stripUnderlineMarkers(`${prefix}____${suffix}`)
+            .replace(/\s+/g, ' ')
+            .trim();
+          output.push(stem);
+          output.push(`答案：${underlined.answer}`);
+          changed = true;
+        }
+        continue;
+      }
+      if (section.type === 'essay') {
+        const questionBlocks = [];
+        let block = null;
+        for (const rawLine of section.lines) {
+          const line = stripUnderlineMarkers(rawLine);
+          const start = parseQuestionStart(line);
+          if (start) {
+            if (block) questionBlocks.push(block);
+            block = { number: start.number, lines: [line] };
+          } else if (block) {
+            block.lines.push(line);
+          }
+        }
+        if (block) questionBlocks.push(block);
+        for (const item of questionBlocks) {
+          let split = 1;
+          while (split < item.lines.length) {
+            const line = item.lines[split];
+            if (parseQuestionScore(line) > 0) break;
+            const plain = stripUnderlineMarkers(cleanLine(line));
+            const stillQuestion =
+              /^[（(]\s*\d+\s*[)）]/.test(plain) ||
+              /^当.*为何值/.test(plain) ||
+              /^(?:求出|求|矩阵|证明|判断|讨论|试)/.test(plain);
+            if (!stillQuestion) break;
+            split += 1;
+          }
+          const answerLines = item.lines.slice(split);
+          if (!answerLines.length) {
+            warnings.push(`第 ${item.number} 题没有找到参考答案，已跳过。`);
+            continue;
+          }
+          output.push(...item.lines.slice(0, split));
+          output.push(`答案：${answerLines.join(' ')}`);
+          changed = true;
+        }
+        continue;
+      }
+      output.push(...section.lines.map(stripUnderlineMarkers));
+    }
+    return changed ? { source: output.join('\n'), warnings } : null;
+  }
+
+  function chineseNumeralToNumber(value) {
+    const text = String(value || '').trim();
+    if (/^\d+$/.test(text)) return Number(text);
+    const digits = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+    if (text === '十') return 10;
+    if (/^[一二三四五六七八九十]+$/.test(text)) {
+      const tenIndex = text.indexOf('十');
+      if (tenIndex < 0) return digits[text] || 0;
+      const tens = tenIndex === 0 ? 1 : digits[text[tenIndex - 1]] || 0;
+      const ones = tenIndex + 1 < text.length ? digits[text[tenIndex + 1]] || 0 : 0;
+      return tens * 10 + ones;
+    }
+    return Number(text) || 0;
+  }
+
+  function highMathPaperHeading(line) {
+    const compact = stripUnderlineMarkers(line).replace(/\s+/g, '');
+    if (!compact || compact.length > 70) return null;
+    const answer = /参考答案$/.test(compact);
+    const base = answer ? compact.replace(/参考答案$/, '') : compact;
+    const match = base.match(/^(.*?)(?:模拟)?试卷([一二三四五六七八九十\d]+)$/);
+    if (!match) return null;
+    const setNumber = chineseNumeralToNumber(match[2]);
+    if (!setNumber) return null;
+    return { setNumber, answer, title: compact };
+  }
+
+  function highMathSectionHeading(line) {
+    const source = stripUnderlineMarkers(line)
+      .replace(/觧/g, '解')
+      .replace(
+        /^\d{1,2}\s*[、.．]\s*(?=(?:填空题|选择题|判断题|计算题|解答题|简答题|证明题|求解题?)\s*[：:（(])/,
+        '',
+      )
+      .trim();
+    if (!source || source.length > 500) return null;
+    if (/^(?:得分|阅卷人|评卷人|复核人|总分)$/.test(source)) return null;
+    let rest = '';
+    let chinesePrefix = false;
+    let matched = source.match(/^([一二三四五六七八九十]+)\s*[、.．]\s*(.*)$/);
+    if (matched) {
+      rest = matched[2];
+      chinesePrefix = true;
+    }
+    else {
+      matched = source.match(/^(填空题|选择题|判断题|计算题|解答题|简答题|证明题|求解题?)\s*([：:].*)$/);
+      if (!matched) return null;
+      rest = source;
+    }
+    const protectedRest = protectFormulaMarkers(rest);
+    const colonIndex = protectedRest.text.search(/[：:]/);
+    const heading = colonIndex >= 0 && colonIndex <= 40 ? protectedRest.restore(protectedRest.text.slice(0, colonIndex)) : rest;
+    const inline =
+      colonIndex >= 0 && colonIndex <= 40
+        ? protectedRest.restore(protectedRest.text.slice(colonIndex + 1)).trim()
+        : '';
+    if (!(/^解/.test(heading) || /填空|选择|判断|计算|解答|简答|证明|求解|微分方程|级数|积分|求导/.test(heading))) {
+      // 答案区有时把「三．」和第一条答案写在同一行，例如「三．1. 解：…」。
+      if (chinesePrefix && (!rest.trim() || /^\d/.test(rest.trim()) || /^\[\[题炼公式:/.test(rest.trim()))) {
+        return { type: 'essay', inline: rest.trim() };
+      }
+      return null;
+    }
+    let type = typeHintFromText(heading);
+    if (!type && (/^解/.test(heading) || /计算|解答|求解|证明|微分方程|级数|积分|求导/.test(heading))) type = 'essay';
+    if (!type) return null;
+    return { type, inline };
+  }
+
+  function splitHighMathSections(lines) {
+    const sections = [];
+    let current = null;
+    for (const rawLine of lines) {
+      const line = stripUnderlineMarkers(rawLine).trim();
+      const heading = highMathSectionHeading(line);
+      if (heading) {
+        current = { type: heading.type, lines: heading.inline ? [heading.inline] : [] };
+        sections.push(current);
+        continue;
+      }
+      if (current && line) current.lines.push(line);
+    }
+    return sections;
+  }
+
+  function formulaTextForMeta(formulaMeta, id) {
+    const entry = formulaMeta.get(Number(id));
+    if (!entry) return '';
+    if (Array.isArray(entry.textParts) && entry.textParts.length) return entry.textParts.join('');
+    return '';
+  }
+
+  function replaceFormulaLabelTokens(line, formulaMeta) {
+    return String(line || '').replace(
+      /\[\[题炼公式:(\d+)(?:\|[\d.]+\|[\d.]+)?\]\]/g,
+      (all, rawId, offset, whole) => {
+        const text = formulaTextForMeta(formulaMeta, rawId).replace(/\s+/g, '');
+        if (/^\d{1,2}$/.test(text) && /^\s*[、.．；;]/.test(whole.slice(offset + all.length))) return text;
+        return all;
+      },
+    );
+  }
+
+  function replaceFormulaTokensWithText(line, formulaMeta) {
+    return String(line || '').replace(
+      /\[\[题炼公式:(\d+)(?:\|[\d.]+\|[\d.]+)?\]\]/g,
+      (all, rawId) => formulaTextForMeta(formulaMeta, rawId),
+    );
+  }
+
+  function splitSequentialNumberedEntries(text, maxCount = 60) {
+    const source = String(text || '');
+    const markerRe = /(?<!\d)(\d{1,2})\s*[、.．]\s*/g;
+    const labels = [];
+    let match;
+    while ((match = markerRe.exec(source)) && labels.length < maxCount) {
+      const before = match.index > 0 ? source[match.index - 1] : '';
+      if (before && !/[\s；;，,、\]\[]/.test(before)) continue;
+      const number = Number(match[1]);
+      if (number !== labels.length + 1) continue;
+      labels.push({ number, start: match.index, contentStart: markerRe.lastIndex });
+    }
+    const entries = [];
+    for (let index = 0; index < labels.length; index += 1) {
+      const label = labels[index];
+      const end = index + 1 < labels.length ? labels[index + 1].start : source.length;
+      const raw = source
+        .slice(label.contentStart, end)
+        .replace(/^[\s，,；;]+|[\s，,；;]+$/g, '')
+        .trim();
+      entries.push({ number: label.number, raw });
+    }
+    return entries;
+  }
+
+  function countHighMathQuestionStarts(section, formulaMeta) {
+    const numbers = new Set();
+    for (const rawLine of section.lines) {
+      const line = replaceFormulaLabelTokens(rawLine, formulaMeta);
+      const start = parseQuestionStart(line);
+      if (start && (start.style === 'plain' || ['fill', 'single', 'multi', 'choice'].includes(section.type))) {
+        numbers.add(start.number);
+      }
+      if (section.type === 'essay') {
+        const protectedLine = protectFormulaMarkers(line);
+        for (const match of protectedLine.text.matchAll(/\s+(\d{1,2})\s*[、.．]\s*/g)) {
+          numbers.add(Number(match[1]));
+        }
+      }
+    }
+    return numbers.size;
+  }
+
+  function insertEmbeddedFormulaAnswerLabel(text, formulaMeta, labelNumber) {
+    const pattern = new RegExp(`^${labelNumber}\\s*[、.．]`);
+    return String(text || '').replace(
+      /\[\[题炼公式:(\d+)(?:\|[\d.]+\|[\d.]+)?\]\]/g,
+      (all, rawId) => {
+        const parts = formulaMeta.get(Number(rawId))?.textParts;
+        if (Array.isArray(parts) && parts.some((part) => pattern.test(String(part).trim()))) {
+          return `${labelNumber}．${all}`;
+        }
+        return all;
+      },
+    );
+  }
+
+  function extractHighMathAnswerMap(section, formulaMeta, hint) {
+    const normalized = section.lines.map((line) => replaceFormulaLabelTokens(line, formulaMeta));
+    const map = new Map();
+    if (section.type === 'single' || section.type === 'multi' || section.type === 'choice') {
+      const plain = replaceFormulaTokensWithText(normalized.join(' '), formulaMeta);
+      let letters = (plain.match(/[A-F]/g) || []).map((letter) => letter.toUpperCase());
+      if (hint > 0) letters = letters.slice(0, hint);
+      for (let index = 0; index < letters.length; index += 1) {
+        map.set(index + 1, { raw: letters[index], letters: [letters[index]] });
+      }
+      return map;
+    }
+    if (section.type === 'fill') {
+      const entries = splitSequentialNumberedEntries(normalized.join('\n'), hint > 0 ? hint : 30);
+      for (const entry of entries) {
+        if (entry.raw) map.set(entry.number, { raw: entry.raw });
+      }
+      return map;
+    }
+    let answerText = normalized.join('\n');
+    let entries = splitSequentialNumberedEntries(answerText, 60);
+    if (hint > entries.length) {
+      for (let attempt = 0; attempt < hint && entries.length < hint; attempt += 1) {
+        const expected = entries.length + 1;
+        const updated = insertEmbeddedFormulaAnswerLabel(answerText, formulaMeta, expected);
+        if (updated === answerText) break;
+        answerText = updated;
+        entries = splitSequentialNumberedEntries(answerText, 60);
+      }
+    }
+    for (const entry of entries) {
+      if (entry.raw) map.set(entry.number, { raw: entry.raw });
+    }
+    if (!map.size && hint > 0) {
+      const joined = answerText;
+      const tokens = Array.from(joined.matchAll(/\[\[题炼公式:\d+(?:\|[\d.]+\|[\d.]+)?\]\]/g)).map((item) => item[0]);
+      if (tokens.length === hint) {
+        tokens.forEach((raw, index) => map.set(index + 1, { raw }));
+      } else {
+        const cleanLines = joined
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean);
+        if (cleanLines.length === hint) cleanLines.forEach((raw, index) => map.set(index + 1, { raw }));
+      }
+    }
+    return map;
+  }
+
+  function splitHighMathQuestionBlocks(section, expectedCount, formulaMeta) {
+    let normalized = section.lines
+      .map((line) => replaceFormulaLabelTokens(line, formulaMeta).trim())
+      .filter(Boolean)
+      .filter((line) => !/^(?:得分|阅卷人|评卷人|复核人|总分)$/.test(line))
+      .filter((line) => !/^[（(]\s*每(?:空|题|小)?[^）)]*分[^）)]*[）)]$/.test(line));
+    if (section.type === 'essay') {
+      const splitLines = [];
+      for (const line of normalized) {
+        let cursor = 0;
+        const pattern = /\s+(\d{1,2}\s*[、.．]\s*)/g;
+        let match;
+        while ((match = pattern.exec(line))) {
+          if (match.index > cursor) splitLines.push(line.slice(cursor, match.index).trim());
+          cursor = match.index + 1;
+          pattern.lastIndex = match.index + 1;
+        }
+        if (cursor < line.length) splitLines.push(line.slice(cursor).trim());
+        else if (cursor === 0) splitLines.push(line);
+      }
+      normalized = splitLines.filter(Boolean);
+    }
+    const starts = normalized.map((line) => {
+      const start = parseQuestionStart(line);
+      if (!start) return null;
+      if (start.style !== 'plain' && !['fill', 'single', 'multi', 'choice'].includes(section.type)) return null;
+      return start;
+    });
+    const firstExplicit = starts.findIndex(Boolean);
+    const blocks = [];
+    let sequence = 1;
+    if (firstExplicit < 0) {
+      for (const line of normalized) blocks.push({ number: sequence++, lines: [line] });
+      return blocks;
+    }
+    if (firstExplicit > 0) {
+      for (const line of normalized.slice(0, firstExplicit)) blocks.push({ number: sequence++, lines: [line] });
+    }
+    let current = null;
+    for (let index = firstExplicit; index < normalized.length; index += 1) {
+      const line = normalized[index];
+      const start = starts[index];
+      if (start) {
+        if (current) blocks.push(current);
+        current = { number: start.number, lines: [start.content] };
+      } else if (current) {
+        current.lines.push(line);
+      }
+    }
+    if (current) blocks.push(current);
+    let resultBlocks = blocks;
+    if (expectedCount > 0 && resultBlocks.length > expectedCount) resultBlocks = resultBlocks.slice(0, expectedCount);
+    resultBlocks.forEach((block, index) => {
+      block.number = index + 1;
+    });
+    if (['single', 'multi', 'choice'].includes(section.type)) {
+      for (const block of resultBlocks) {
+        block.lines = block.lines.map((line) =>
+          line
+            .replace(
+              /(^|\s)([A-F])\s*[.．、:：)）]\s*(?=[A-FＡ-Ｆ]\s*[.．、:：)）])/g,
+              (all, prefix, letter) => `${prefix}${letter}． （空） `,
+            )
+            .replace(/(^|[\s])([A-F])(?=\[\[题炼公式:)/g, '$1$2． '),
+        );
+      }
+    }
+    return resultBlocks;
+  }
+
+  function highMathSectionTitle(type) {
+    if (type === 'fill') return '一、填空题';
+    if (type === 'single' || type === 'multi' || type === 'choice') return '二、选择题';
+    return '三、解答题';
+  }
+
+  function preprocessMultiSetExam(source, formulaMeta) {
+    if (!formulaMeta || !formulaMeta.size) return null;
+    const lines = stripUnderlineMarkers(source).split('\n');
+    const segments = [];
+    let current = null;
+    for (const line of lines) {
+      const heading = highMathPaperHeading(line);
+      if (heading) {
+        current = { ...heading, lines: [] };
+        segments.push(current);
+      } else if (current) {
+        current.lines.push(line);
+      }
+    }
+    const questionPapers = segments.filter((segment) => !segment.answer);
+    const answerPapers = segments.filter((segment) => segment.answer);
+    if (questionPapers.length < 2 || answerPapers.length < 2) return null;
+    const output = [];
+    const warnings = [];
+    let imported = 0;
+    for (const paper of questionPapers) {
+      const answerPaper = answerPapers.find((item) => item.setNumber === paper.setNumber);
+      if (!answerPaper) {
+        warnings.push(`试卷${paper.setNumber}没有找到参考答案，已跳过。`);
+        continue;
+      }
+      const questionSections = splitHighMathSections(paper.lines);
+      const answerSections = splitHighMathSections(answerPaper.lines);
+      if (!questionSections.length || !answerSections.length) continue;
+      for (let index = 0; index < questionSections.length; index += 1) {
+        const questionSection = questionSections[index];
+        const answerSection =
+          answerSections[index] ||
+          answerSections.find((item) => item.type === questionSection.type && !item._used);
+        if (!answerSection) continue;
+        answerSection._used = true;
+        const hint = countHighMathQuestionStarts(questionSection, formulaMeta);
+        const answers = extractHighMathAnswerMap(answerSection, formulaMeta, hint);
+        const blocks = splitHighMathQuestionBlocks(questionSection, answers.size || hint, formulaMeta);
+        if (!blocks.length) continue;
+        const prepared = [];
+        for (const block of blocks) {
+          const answer = answers.get(block.number);
+          if (!answer || !answer.raw) {
+            if (warnings.length < 20) warnings.push(`试卷${paper.setNumber}第 ${block.number} 题没有找到答案，已跳过。`);
+            continue;
+          }
+          prepared.push({ block, answer });
+        }
+        if (!prepared.length) continue;
+        output.push(highMathSectionTitle(questionSection.type));
+        for (const { block, answer } of prepared) {
+          output.push(`${block.number}．${block.lines[0] || ''}`);
+          output.push(...block.lines.slice(1));
+          const isChoice = ['single', 'multi', 'choice'].includes(questionSection.type);
+          output.push(`答案：${answer.raw}`);
+          imported += 1;
+        }
+      }
+    }
+    if (!imported) return null;
+    warnings.unshift(`已自动拆分为 ${questionPapers.length} 套试卷，并按套匹配参考答案。`);
+    return { source: output.join('\n'), warnings };
   }
 
   // ------------------------------------------------------------
@@ -668,7 +1266,7 @@
       if (warnings.length < MAX_WARNINGS) warnings.push(message);
     };
     if (!source.trim()) {
-      return { recognized: false, total: 0, counts, questions, warnings, skipped: 0, truncated: false, figureCount: 0 };
+      return { recognized: false, total: 0, counts, questions, warnings, skipped: 0, truncated: false, figureCount: 0, formulaCount: 0, formulaFillCount: 0 };
     }
     const imageRegistry = new Map();
     for (const image of Array.isArray(options.images) ? options.images : []) {
@@ -676,6 +1274,49 @@
       if (Number.isInteger(id) && typeof image?.dataUrl === 'string' && image.dataUrl.startsWith('data:image/')) {
         imageRegistry.set(id, image);
       }
+    }
+    const formulaRegistry = new Map();
+    const formulaMeta = new Map();
+    for (const formula of Array.isArray(options.formulas) ? options.formulas : []) {
+      const id = Number(formula?.id);
+      if (Number.isInteger(id)) formulaMeta.set(id, formula);
+    }
+    for (const formula of Array.isArray(options.formulas) ? options.formulas : []) {
+      const id = Number(formula?.id);
+      if (
+        Number.isInteger(id) &&
+        typeof formula?.dataUrl === 'string' &&
+        /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(formula.dataUrl) &&
+        formula.dataUrl.length <= MAX_FORMULA_DATA_URL_CHARS
+      ) {
+        formulaRegistry.set(id, {
+          id,
+          dataUrl: formula.dataUrl,
+          width: Number(formula.width) || 0,
+          height: Number(formula.height) || 0,
+        });
+      }
+    }
+    const requestedFormulaIds = new Set();
+    for (const match of source.matchAll(/\[\[题炼公式:(\d+)(?:\|[\d.]+\|[\d.]+)?\]\]/g)) {
+      requestedFormulaIds.add(Number(match[1]));
+    }
+    const missingFormulaIds = Array.from(requestedFormulaIds).filter((id) => !formulaRegistry.has(id));
+    if (requestedFormulaIds.size && missingFormulaIds.length) {
+      return {
+        recognized: false,
+        total: 0,
+        counts,
+        questions: [],
+        warnings: [
+          '这份文件含有 WMF / EMF 公式图，但公式图片还没有完全转换成功。为避免导入缺少公式的残缺题库，已暂停识别；请在本地完整版重试，或使用「图片试卷」逐页识别。',
+        ],
+        skipped: 0,
+        truncated: false,
+        figureCount: 0,
+        formulaCount: 0,
+        formulaFillCount: 0,
+      };
     }
     const attachImages = (target, imageIds) => {
       if (!target || !Array.isArray(imageIds) || !imageIds.length) return;
@@ -688,7 +1329,12 @@
       }
     };
 
-    const lines = source.split('\n');
+    const prepared = preprocessMultiSetExam(source, formulaMeta) || preprocessEmbeddedAnswerExam(source);
+    const workingSource = prepared ? prepared.source : stripUnderlineMarkers(source);
+    if (Array.isArray(prepared?.warnings)) {
+      for (const warning of prepared.warnings) pushWarning(warning);
+    }
+    const lines = workingSource.split('\n');
     let current = null;
     let sectionQuestions = [];
     let sectionAnswerMap = new Map();
@@ -730,7 +1376,7 @@
         if (!raw.answerLines.length && sectionAnswerMap.has(raw.number)) {
           raw.answerLines.push(sectionAnswerMap.get(raw.number));
         }
-        const built = buildQuestion(raw, raw.sectionType, raw.sectionScore);
+        const built = buildQuestion(raw, raw.sectionType, raw.sectionScore, formulaRegistry);
         if (built.question) {
           questions.push(built.question);
           counts[built.question.type] += 1;
@@ -931,6 +1577,11 @@
     }
 
     commitSection();
+    const formulaFillCount = questions.filter((question) => {
+      if (question.type !== 'fill') return false;
+      const answers = Array.isArray(question.answer) ? question.answer : [question.answer];
+      return answers.some((item) => typeof item === 'string' && item.includes('[[公式:'));
+    }).length;
     if (truncated) {
       pushWarning(`题单超过 ${MAX_QUESTIONS} 道，只保留了前 ${questions.length} 道。`);
     }
@@ -943,6 +1594,8 @@
       skipped,
       truncated,
       figureCount: questions.reduce((sum, question) => sum + (question.figures?.length || 0), 0),
+      formulaCount: questions.reduce((sum, question) => sum + (question.formulas?.length || 0), 0),
+      formulaFillCount,
     };
   }
 

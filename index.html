@@ -9,6 +9,7 @@
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="elysia.css">
+  <link rel="stylesheet" href="vendor/katex/katex.min.css">
 </head>
 <body>
   <!-- 图标库：全部内嵌，断网也能正常显示 -->
@@ -92,6 +93,10 @@
           <svg class="icon"><use href="#ico-layers"></use></svg>
           <span>课程知识地图</span>
         </a>
+        <a class="nav-link" data-nav="vision" href="#/vision">
+          <svg class="icon"><use href="#ico-eye"></use></svg>
+          <span>图片试卷</span>
+        </a>
         <a class="nav-link" data-nav="wrong" href="#/wrong">
           <svg class="icon"><use href="#ico-alert"></use></svg>
           <span>错题本</span>
@@ -133,7 +138,7 @@
       </button>
 
       <div class="sidebar-foot">
-          <span>题炼 v1.8</span>
+          <span>题炼 v1.9</span>
         <span>·</span>
         <span>把不会的题，炼会。</span>
       </div>
@@ -173,10 +178,12 @@
 
   <script src="vendor/fflate.min.js" defer></script>
   <script src="vendor/pdf.min.js" defer></script>
+  <script src="vendor/katex/katex.min.js" defer></script>
   <script src="extractor.js" defer></script>
   <script src="question-parser.js" defer></script>
   <script src="generator.js" defer></script>
   <script src="ai.js" defer></script>
+  <script src="vision.js" defer></script>
   <script src="vendor/qrcode.js" defer></script>
   <script src="app.js" defer></script>
   <script src="sakura-click.js" defer></script>

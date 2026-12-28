@@ -258,6 +258,130 @@ check(parsedFigures.figureCount === 2, '解析结果统计题目配图数量');
 const noFigures = Parser.parseQuestionBank('选 择 题\n1．图片题（ ）\n[[题炼图片:1]]\n答案：B');
 check(noFigures.total === 0 && noFigures.skipped === 1, '没有读取到图片数据时不会生成残缺的图片题');
 
+console.log('8. 自动编号、下划线答案与内联公式');
+const embeddedExamText = `选择题（每小题3分，共6分）
+1. 下列式子正确的是（ C ）：
+（A） [[题炼公式:1|11|10]] （B）[[题炼公式:2|12|10]]
+（C）[[题炼公式:3|13|10]] （D）[[题炼公式:4|14|10]]
+2. 第二题的答案为（ A ）：
+（A）甲 （B）乙 （C）丙 （D）丁
+填空题（每小题3分）
+1. 计算结果为[[u]] [[/u]][[题炼公式:5|15|10]][[u]] 。[[/u]]
+三、计算题.
+1. 求[[题炼公式:6|16|10]]的值。（5分）
+[[题炼公式:7|17|10]]（5分）`;
+const embeddedFormulas = Array.from({ length: 7 }, (_, index) => ({
+  id: index + 1,
+  dataUrl: tinyPng,
+  width: 20 + index,
+  height: 10,
+}));
+const embeddedParsed = Parser.parseQuestionBank(embeddedExamText, { formulas: embeddedFormulas });
+check(
+  embeddedParsed.total === 4 &&
+    embeddedParsed.counts.single === 2 &&
+    embeddedParsed.counts.fill === 1 &&
+    embeddedParsed.counts.essay === 1,
+  '无显式「答案：」的试卷可用括号答案、下划线填空和分数行原题导入',
+);
+check(
+  embeddedParsed.questions[0]?.answer === 2 && embeddedParsed.questions[0]?.options?.length === 4,
+  '括号内答案从题干剥离并转换为选项索引',
+);
+check(
+  embeddedParsed.questions[0]?.options.every((option) => option.includes('[[公式:')) &&
+    embeddedParsed.questions[0]?.formulas?.length === 4,
+  '题干和四个选项中的内联公式均按位置保留',
+);
+check(
+  embeddedParsed.questions[1]?.answer === 0 && embeddedParsed.questions[1]?.options?.join('|') === '甲|乙|丙|丁',
+  '重复或错位的 Word 自动编号不影响选项字母顺序',
+);
+const embeddedFill = embeddedParsed.questions[2];
+check(
+  embeddedFill?.type === 'fill' &&
+    embeddedFill?.stem.includes('____') &&
+    embeddedFill?.answer?.some((item) => item.includes('[[公式:')) &&
+    embeddedFill?.formulas?.length >= 1,
+  '下划线内的公式答案被分离出来，题干保留下划线空位',
+);
+check(
+  embeddedParsed.questions[3]?.type === 'essay' &&
+    embeddedParsed.questions[3]?.answer.includes('[[公式:') &&
+    !embeddedParsed.questions[3]?.stem.includes('题炼公式'),
+  '计算题的题干与参考答案分别保留公式图',
+);
+check(embeddedParsed.skipped === 0 && embeddedParsed.formulaCount >= 7, '内联公式试卷无跳过并统计公式数量');
+
+console.log('9. 多套试卷按套匹配参考答案');
+const multiSetText = `高等数学（下）试卷一
+一、填空题
+（1）第一套填空题[[题炼公式:1|20|10]]
+二、选择题
+（1）第一套选择题[[题炼公式:2|20|10]]（ ）
+A. 甲 B. 乙 C. 丙 D. 丁
+三、计算题
+1、求第一套计算题[[题炼公式:3|20|10]]
+2、求第一套计算题二[[题炼公式:4|20|10]]
+高等数学（下）试卷二
+一、填空题
+（1）第二套填空题[[题炼公式:5|20|10]]
+二、选择题
+（1）第二套选择题[[题炼公式:6|20|10]]（ ）
+A. 甲 B. 乙 C. 丙 D. 丁
+三、计算题
+1、求第二套计算题[[题炼公式:7|20|10]]
+2、求第二套计算题二[[题炼公式:8|20|10]]
+高等数学（下）模拟试卷一参考答案
+一、填空题：
+1.[[题炼公式:9|20|10]]
+二、选择题：
+1.[[题炼公式:10|20|10]]
+三、计算题
+1、解：[[题炼公式:11|20|10]]
+2、解：[[题炼公式:12|20|10]]
+高等数学（下）模拟试卷二参考答案
+一、填空题：
+1.[[题炼公式:13|20|10]]
+二、选择题：
+1.[[题炼公式:14|20|10]]
+三、计算题
+1、解：[[题炼公式:15|20|10]]
+2、解：[[题炼公式:16|20|10]]`;
+const multiFormulas = Array.from({ length: 16 }, (_, index) => ({
+  id: index + 1,
+  dataUrl: tinyPng,
+  width: 30 + index,
+  height: 10,
+  textParts:
+    index + 1 === 10 ? ['B'] : index + 1 === 14 ? ['D'] : index + 1 === 9 || index + 1 === 13 ? ['1'] : [],
+}));
+const multiParsed = Parser.parseQuestionBank(multiSetText, { formulas: multiFormulas });
+check(
+  multiParsed.total === 8 &&
+    multiParsed.counts.fill === 2 &&
+    multiParsed.counts.single === 2 &&
+    multiParsed.counts.essay === 4,
+  '两套试卷的填空、选择和计算题都能按套拆开',
+);
+check(multiParsed.skipped === 0, '多选题卷没有因为题号重新从 1 开始而漏题');
+check(
+  multiParsed.questions[1]?.answer === 1 &&
+    multiParsed.questions.filter((question) => question.type === 'single')[1]?.answer === 3,
+  '每套试卷的选择题答案使用本套答案区的字母',
+);
+check(
+  multiParsed.questions[0]?.stem.includes('第一套填空题') &&
+    multiParsed.questions[4]?.stem.includes('第二套填空题') &&
+    multiParsed.questions[4]?.answer?.[0]?.includes('[[公式:'),
+  '两套试卷的题干与参考答案没有错配',
+);
+const missingFormulaData = Parser.parseQuestionBank('选 择 题\n1．含公式[[题炼公式:1|20|10]]（ ）\nA．甲 B．乙 C．丙 D．丁\n答案：A');
+check(
+  missingFormulaData.total === 0 && missingFormulaData.warnings.some((warning) => warning.includes('公式图片还没有完全转换')),
+  '公式图未转换成功时拒绝生成缺少公式的残缺题库',
+);
+
 console.log('');
 if (failures) {
   console.error(`共 ${failures} 项失败。`);

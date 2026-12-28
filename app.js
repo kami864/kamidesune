@@ -9,8 +9,9 @@
   const AI = globalThis.TilianAI;
   const Extractor = globalThis.TilianExtractor;
   const QuestionParser = globalThis.TilianQuestionParser;
+  const Vision = globalThis.TilianVision;
 
-  const APP_VERSION = '1.8.2';
+  const APP_VERSION = '1.9.0';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
@@ -23,6 +24,7 @@
     new: '新建题库',
     bank: '题库详情',
     courses: '课程知识地图',
+    vision: '图片试卷',
     wrong: '错题本',
     stats: '数据统计',
     sync: '手机同步',
@@ -40,6 +42,7 @@
   const KIND_META = {
     ai: { label: 'AI 生成', icon: 'sparkles' },
     local: { label: '资料生成', icon: 'layers' },
+    vision: { label: '图片识别', icon: 'eye' },
     demo: { label: '示例题库', icon: 'book' },
     import: { label: '导入题库', icon: 'upload' },
   };
@@ -116,6 +119,9 @@
   const MAX_QUESTION_FIGURES = 4;
   const MAX_FIGURE_DATA_URL_CHARS = 1500000;
   const MAX_QUESTION_FIGURE_CHARS = 2800000;
+  const MAX_QUESTION_FORMULAS = 80;
+  const MAX_INLINE_FORMULA_CHARS = 1200000;
+  const MAX_QUESTION_INLINE_CHARS = 5000000;
   const AI_TOPIC_EXAMPLES = [
     'C 语言指针与数组',
     'TCP 三次握手与四次挥手',
@@ -124,6 +130,21 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.9.0',
+      date: '2026-12-29',
+      title: '公式试卷原题导入与图片试卷识别',
+      summary: 'Word 公式图可以转成图片后放回题目原位，多套公式试卷按套匹配答案；同时新增用视觉模型识别试卷截图的入口。',
+      items: [
+        '本地完整版新增 WMF / EMF → PNG 公式转换：Word 里的公式图会按原位置放回题干、选项、答案和解析中，不再因为公式是图片而整份试卷无法导入。',
+        '支持 Word 自动编号、括号内选择题答案、下划线填空答案，以及「计算题」中无编号或用错编号的题目，按题目顺序还原。',
+        '新增多套试卷按套拆分与答案区匹配：高数 7 套试卷实测可导入 137 道题（35 单选 + 42 填空 + 60 大题），线性代数 B 卷实测可导入 17 道题（5 单选 + 5 填空 + 7 大题）。',
+        '公式图会作为题目的一部分保存在题库中，在答题页、结果页、错题本和题库详情中显示；图片公式题不再复制成文字，仍是原始公式外观。',
+        '新增「图片试卷」页面：上传试卷页面图片，交给支持视觉的模型转成题目，公式用 LaTeX 渲染，可核对后保存为题库。',
+        'AI 设置新增「图片识别模型」：可单独填写 gpt-4o、qwen-vl-max、Qwen2.5-VL 等视觉模型，不影响原有的文字出题模型。',
+        '视觉识别只会保留题干和答案都识别到的题目，缺失答案的题会跳过提示；图片会发送给配置的模型服务，识别结果可能存在公式或数字转写误差。',
+      ],
+    },
     {
       version: '1.8.2',
       date: '2026-12-29',
@@ -253,6 +274,7 @@
     generating: false,
     confirmAction: null,
     quiz: null,
+    vision: { images: [], result: null, busy: false, error: '', abort: null },
   };
 
   // ============================================================
@@ -313,7 +335,11 @@
   }
 
   function textWithoutImageMarkers(value) {
-    return String(value ?? '').replace(/\[\[题炼图片:\d+\]\]/g, ' ').replace(/[ \t]+/g, ' ');
+    return String(value ?? '')
+      .replace(/\[\[题炼图片:\d+\]\]/g, ' ')
+      .replace(/\[\[题炼公式:\d+(?:\|[\d.]+\|[\d.]+)?\]\]/g, ' ')
+      .replace(/\[\[u\]\]|\[\[\/u\]\]/g, '')
+      .replace(/[ \t]+/g, ' ');
   }
 
   function normalizeFillAnswer(value) {
@@ -509,8 +535,75 @@
     return `<span class="q-type-pill q-type-${className}">${meta.label}</span>`;
   }
 
-  function renderStem(stem) {
-    return esc(stem).replace(/_{2,}/g, '<span class="blank">　</span>');
+  function richText(value, question) {
+    const formulas = Array.isArray(question?.formulas) ? question.formulas : [];
+    const source = String(value ?? '');
+    const imageHtml = (rawIndex) => {
+      const formula = formulas[Number(rawIndex)];
+      if (
+        !formula ||
+        typeof formula.dataUrl !== 'string' ||
+        !/^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(formula.dataUrl) ||
+        formula.dataUrl.length > MAX_INLINE_FORMULA_CHARS
+      ) {
+        return '';
+      }
+      const width = Math.max(4, Math.min(1200, Number(formula.width) || 160));
+      const height = Math.max(4, Math.min(1200, Number(formula.height) || 40));
+      return `<img class="inline-formula" src="${esc(formula.dataUrl)}" width="${Math.round(width)}" height="${Math.round(height)}" alt="${esc(formula.alt || '公式')}">`;
+    };
+    const pattern = /\[\[公式:(\d+)\]\]|\\\(([\s\S]*?)\\\)|\\\[([\s\S]*?)\\\]/g;
+    let result = '';
+    let lastIndex = 0;
+    let match;
+    while ((match = pattern.exec(source))) {
+      result += esc(source.slice(lastIndex, match.index));
+      if (match[1] !== undefined) {
+        result += imageHtml(match[1]);
+      } else {
+        const displayMode = match[3] !== undefined;
+        const latex = displayMode ? match[3] : match[2];
+        const katex = globalThis.katex;
+        if (katex?.renderToString) {
+          try {
+            result += katex.renderToString(latex, {
+              displayMode,
+              throwOnError: false,
+              strict: 'ignore',
+              trust: false,
+            });
+          } catch {
+            result += `<code class="math-fallback">${esc(match[0])}</code>`;
+          }
+        } else {
+          result += `<code class="math-fallback">${esc(match[0])}</code>`;
+        }
+      }
+      lastIndex = pattern.lastIndex;
+    }
+    result += esc(source.slice(lastIndex));
+    return result;
+  }
+
+  function renderStem(stem, question = null) {
+    const source = String(stem ?? '');
+    const pattern = /\[\[公式:\d+\]\]|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]/g;
+    let prepared = '';
+    let lastIndex = 0;
+    let match;
+    const blankToken = '\uE200';
+    while ((match = pattern.exec(source))) {
+      prepared += source.slice(lastIndex, match.index).replace(/_{2,}/g, blankToken);
+      let segment = match[0];
+      if (/^\\[(\[]/.test(segment)) {
+        // 有些视觉模型会把填空下划线写进 LaTeX；换成一个可见的数学空位，避免 KaTeX 报错破坏 HTML。
+        segment = segment.replace(/_{2,}/g, '\\underline{\\hspace{1.2em}}');
+      }
+      prepared += segment;
+      lastIndex = pattern.lastIndex;
+    }
+    prepared += source.slice(lastIndex).replace(/_{2,}/g, blankToken);
+    return richText(prepared, question).replace(new RegExp(blankToken, 'g'), '<span class="blank">　</span>');
   }
 
   function questionFiguresHtml(question) {
@@ -633,6 +726,7 @@
       provider,
       baseUrl: PROVIDERS[provider].baseUrl,
       model: PROVIDERS[provider].model,
+      visionModel: '',
       apiKey: '',
     };
   }
@@ -646,6 +740,7 @@
       provider,
       baseUrl: typeof raw.baseUrl === 'string' && raw.baseUrl.trim() ? raw.baseUrl.trim() : defaults.baseUrl,
       model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : defaults.model,
+      visionModel: typeof raw.visionModel === 'string' ? raw.visionModel.trim() : '',
       apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
     };
   }
@@ -812,8 +907,31 @@
     return figures;
   }
 
-  function withQuestionFigures(question, figures) {
+  function sanitizeQuestionFormulas(raw) {
+    if (!Array.isArray(raw?.formulas)) return [];
+    const formulas = [];
+    let totalChars = 0;
+    for (const item of raw.formulas) {
+      if (!item || typeof item !== 'object') continue;
+      const source = typeof item.dataUrl === 'string' ? item.dataUrl.trim() : '';
+      if (!/^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(source)) continue;
+      if (source.length > MAX_INLINE_FORMULA_CHARS) continue;
+      if (totalChars + source.length > MAX_QUESTION_INLINE_CHARS) break;
+      formulas.push({
+        dataUrl: source,
+        width: Math.max(4, Math.min(1200, Number(item.width) || 160)),
+        height: Math.max(4, Math.min(1200, Number(item.height) || 40)),
+        alt: typeof item.alt === 'string' && item.alt.trim() ? item.alt.trim().slice(0, 20) : '公式',
+      });
+      if (formulas.length >= MAX_QUESTION_FORMULAS) break;
+      totalChars += source.length;
+    }
+    return formulas;
+  }
+
+  function withQuestionFigures(question, figures, formulas = []) {
     if (figures.length) question.figures = figures;
+    if (formulas.length) question.formulas = formulas;
     return question;
   }
 
@@ -844,6 +962,7 @@
     if (!stem) return null;
     const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uid('q');
     const figures = sanitizeQuestionFigures(raw);
+    const formulas = sanitizeQuestionFormulas(raw);
     const explanation =
       Array.isArray(raw.explanation)
         ? raw.explanation.join(' ')
@@ -858,7 +977,7 @@
       if (options.length < 2) return null;
       const answer = parseAnswerIndex(raw.answer, options.length);
       if (answer < 0) return null;
-      return withQuestionFigures({ id, type, stem, options, answer, explanation }, figures);
+      return withQuestionFigures({ id, type, stem, options, answer, explanation }, figures, formulas);
     }
     if (type === 'multi') {
       const options = Array.isArray(raw.options)
@@ -870,12 +989,12 @@
         options.length,
       );
       if (answer.length < 2 || answer.length >= options.length) return null;
-      return withQuestionFigures({ id, type, stem, options, answer, explanation }, figures);
+      return withQuestionFigures({ id, type, stem, options, answer, explanation }, figures, formulas);
     }
     if (type === 'judge') {
       const answer = parseBooleanAnswer(raw.answer);
       if (answer === null) return null;
-      return withQuestionFigures({ id, type, stem, answer, explanation }, figures);
+      return withQuestionFigures({ id, type, stem, answer, explanation }, figures, formulas);
     }
     if (type === 'essay') {
       const normalized = AI.normalizeQuestion({ ...raw, type: 'essay' }, ['essay']);
@@ -888,12 +1007,12 @@
         keywords: normalized.keywords,
         maxScore: normalized.maxScore,
         explanation,
-      }, figures);
+      }, figures, formulas);
     }
     const rawAnswers = Array.isArray(raw.answer) ? raw.answer : raw.answer === undefined || raw.answer === null ? [] : [raw.answer];
     const answers = [...new Set(rawAnswers.map((item) => String(item ?? '').trim()).filter(Boolean))].slice(0, 8);
     if (!answers.length) return null;
-    return withQuestionFigures({ id, type, stem, answer: answers, explanation }, figures);
+    return withQuestionFigures({ id, type, stem, answer: answers, explanation }, figures, formulas);
   }
 
   function sanitizeKnowledgeAnalysis(raw, fallbackCourse = '') {
@@ -2129,7 +2248,7 @@
             return `
               <div class="${classes.join(' ')}">
                 <span class="option-static-key">${optionLetter(index)}</span>
-                <span>${esc(text)}</span>
+                <span>${richText(text, question)}</span>
               </div>
             `;
           })
@@ -2146,10 +2265,10 @@
       return `
         <div class="answer-line">
           <span>${correctLabel}</span>
-          <strong>${esc(correctAnswerDisplay(question))}</strong>
+          <strong>${richText(correctAnswerDisplay(question), question)}</strong>
           <span>·</span>
           <span>你的答案</span>
-          <span class="${right ? '' : 'your-wrong'}">${esc(givenAnswerDisplay(question, given))}</span>
+          <span class="${right ? '' : 'your-wrong'}">${richText(givenAnswerDisplay(question, given), question)}</span>
           ${essayScore ? `<span>·</span><span>得分</span><strong>${essayScore.earned} / ${essayScore.maxScore}</strong>` : ''}
         </div>
       `;
@@ -2157,7 +2276,7 @@
     return `
       <div class="answer-line">
         <span>${correctLabel}</span>
-        <strong>${esc(correctAnswerDisplay(question))}</strong>
+        <strong>${richText(correctAnswerDisplay(question), question)}</strong>
       </div>
     `;
   }
@@ -2181,8 +2300,8 @@
                 <li class="essay-rubric-item ${score ? (item.matched ? 'is-hit' : 'is-miss') : ''}">
                   <span class="essay-rubric-mark">${score ? icon(item.matched ? 'circle-check' : 'circle-x') : icon('target')}</span>
                   <span class="essay-rubric-text">
-                    <strong>${esc(item.text)}</strong>
-                    ${item.alternatives?.length ? `<small>也接受：${item.alternatives.map(esc).join(' / ')}</small>` : ''}
+                    <strong>${richText(item.text, question)}</strong>
+                    ${item.alternatives?.length ? `<small>也接受：${item.alternatives.map((text) => richText(text, question)).join(' / ')}</small>` : ''}
                   </span>
                   <span class="essay-rubric-points">${item.points} 分</span>
                 </li>
@@ -2194,11 +2313,11 @@
     `;
   }
 
-  function explanationHtml(explanation) {
+  function explanationHtml(explanation, question = null) {
     return `
       <div class="explanation">
         ${icon('lightbulb')}
-        <div><span class="explanation-label">解析</span>　${esc(explanation || '暂无解析。')}</div>
+        <div><span class="explanation-label">解析</span>　${richText(explanation || '暂无解析。', question)}</div>
       </div>
     `;
   }
@@ -2210,7 +2329,7 @@
           <span class="q-index">${String(position).padStart(2, '0')}</span>
           <div class="q-main">
             <div class="q-meta">${metaHtml}</div>
-            <div class="q-stem">${renderStem(question.stem)}</div>
+            <div class="q-stem">${renderStem(question.stem, question)}</div>
           </div>
           ${icon('chevron-right', 'q-chevron')}
         </summary>
@@ -2220,7 +2339,7 @@
           ${optionsStaticHtml(question, given, showGiven)}
           ${answerLineHtml(question, given, showGiven)}
           ${question.type === 'essay' ? essayRubricHtml(question, given, showGiven) : ''}
-          ${explanationHtml(question.explanation)}
+          ${explanationHtml(question.explanation, question)}
           ${bodyExtra}
         </div>
       </details>
@@ -2676,6 +2795,15 @@
       provider: settings.provider,
       baseUrl: settings.baseUrl,
       model: settings.model,
+      apiKey: settings.apiKey,
+    };
+  }
+
+  function visionConfig() {
+    return {
+      provider: settings.provider,
+      baseUrl: settings.baseUrl,
+      model: settings.visionModel || settings.model,
       apiKey: settings.apiKey,
     };
   }
@@ -4618,6 +4746,89 @@
     if (overlay) overlay.remove();
   }
 
+  function setFileExtractStatus(title, message) {
+    if (ui.fileExtractTimer) {
+      clearInterval(ui.fileExtractTimer);
+      ui.fileExtractTimer = null;
+    }
+    const titleNode = document.querySelector('#fileExtractOverlay .gen-title');
+    const messageNode = document.getElementById('fileExtractMessage');
+    if (titleNode && title) titleNode.textContent = title;
+    if (messageNode && message) messageNode.textContent = message;
+  }
+
+  async function convertFormulaImages(result) {
+    const formulas = Array.isArray(result?.formulaImages) ? result.formulaImages : [];
+    if (!formulas.length) return result;
+    result.formulaIncomplete = false;
+    result.formulaConvertedCount = 0;
+    const originalWarnings = Array.isArray(result.warnings) ? result.warnings : [];
+    const otherWarnings = originalWarnings.filter((warning) => !/WMF \/ EMF 公式图/.test(warning));
+    if (!runtime.proxy) {
+      result.warnings = originalWarnings;
+      return result;
+    }
+
+    setFileExtractStatus('正在转换试卷公式…', `发现 ${formulas.length} 张 WMF / EMF 公式图，正在转成可显示的图片…`);
+    try {
+      const response = await fetch(new URL('api/convert-formulas', document.baseURI), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: formulas.map((formula) => ({
+            id: formula.id,
+            dataUrl: formula.dataUrl,
+            width: formula.width || 0,
+            height: formula.height || 0,
+          })),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error?.message || `公式转换服务返回 HTTP ${response.status}`);
+      }
+      const converted = new Map(
+        (Array.isArray(data.items) ? data.items : [])
+          .filter((item) => item?.ok && typeof item.dataUrl === 'string')
+          .map((item) => [Number(item.id), item]),
+      );
+      let failed = 0;
+      result.formulaImages = formulas.map((formula) => {
+        const item = converted.get(Number(formula.id));
+        if (!item) {
+          failed += 1;
+          return { ...formula, converted: false };
+        }
+        return {
+          ...formula,
+          dataUrl: item.dataUrl,
+          width: Number(item.width) || formula.width || 0,
+          height: Number(item.height) || formula.height || 0,
+          pixelWidth: item.pixelWidth || 0,
+          pixelHeight: item.pixelHeight || 0,
+          converted: true,
+        };
+      });
+      result.formulaConvertedCount = formulas.length - failed;
+      if (failed > 0) {
+        result.formulaIncomplete = true;
+        result.warnings = [
+          ...otherWarnings,
+          `有 ${failed} 张公式图转换失败。为避免导入缺少公式的残缺题库，已暂停这份文件的原题导入；可以重试、改用「图片试卷」识别，或先在 Word / WPS 中另存后再上传。`,
+        ];
+      } else {
+        result.warnings = otherWarnings;
+      }
+    } catch (error) {
+      result.formulaIncomplete = true;
+      result.warnings = [
+        ...otherWarnings,
+        `公式图片转换失败：${String(error?.message || error).slice(0, 180)}。为避免导入缺少公式的残缺题库，已暂停这份文件的原题导入；请确认本地服务已更新并重试。`,
+      ];
+    }
+    return result;
+  }
+
   function attachNewPage() {
     const form = $('#newBankForm');
     if (!form) return;
@@ -4887,7 +5098,7 @@
         fileQuestionBank.classList.toggle('hidden', !isBankFile);
         if (isBankFile) {
           if (fileQuestionTotal) {
-            fileQuestionTotal.textContent = `共 ${parsed.total} 道题${parsed.figureCount ? ` · 题图 ${parsed.figureCount} 张` : ''}${parsed.skipped ? ` · 跳过 ${parsed.skipped} 道` : ''}`;
+            fileQuestionTotal.textContent = `共 ${parsed.total} 道题${parsed.figureCount ? ` · 题图 ${parsed.figureCount} 张` : ''}${parsed.formulaCount ? ` · 公式 ${parsed.formulaCount} 张` : ''}${parsed.skipped ? ` · 跳过 ${parsed.skipped} 道` : ''}`;
           }
           if (fileQuestionTypes) {
             fileQuestionTypes.innerHTML = TYPE_ORDER.filter((type) => (parsed.counts?.[type] || 0) > 0)
@@ -4901,13 +5112,21 @@
             const parsedWarnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
             fileQuestionNote.textContent = `已按识别结果填好下方的各题型数量，并默认选择「原题导入」。可直接导入，也可以修改各题型数量；原题导入按原顺序选取，不调用 AI，不会改写题目。${
               parsed.figureCount ? ` 已识别并保留 ${parsed.figureCount} 张题目配图。` : ''
+            }${
+              parsed.formulaCount ? ` 已把 ${parsed.formulaCount} 张公式图放回题干、选项和答案的原位置。` : ''
+            }${
+              parsed.formulaFillCount ? ` 其中 ${parsed.formulaFillCount} 道填空题的答案是公式图，公式无法直接键入，练习时请对照参考答案核对。` : ''
             }${parsedWarnings.length ? ` ${parsedWarnings.slice(0, 2).join(' ')}` : ''}`;
           }
         }
       }
       filePreview?.classList.remove('hidden');
       if (filePreviewText) {
-        const preview = result.text.replace(/\[\[题炼图片:\d+\]\]/g, '[图片]').slice(0, 1600);
+        const preview = result.text
+          .replace(/\[\[题炼图片:\d+\]\]/g, '[图片]')
+          .replace(/\[\[题炼公式:\d+(?:\|[\d.]+\|[\d.]+)?\]\]/g, '[公式]')
+          .replace(/\[\[u\]\]|\[\[\/u\]\]/g, '')
+          .slice(0, 1600);
         filePreviewText.textContent = (preview + (result.text.length > 1600 ? '\n\n……（预览仅展示开头部分）' : '')).trim();
       }
       if (fileWarning) {
@@ -4950,6 +5169,7 @@
       showFileExtractOverlay(file.name);
       try {
         const result = await Extractor.extractFile(file);
+        await convertFormulaImages(result);
         if (requestId !== fileRequestId || !form.isConnected) return;
         const detected = Extractor.recognizeCourse({
           fileName: file.name,
@@ -4958,8 +5178,11 @@
           metadataText: result.metadataText,
         });
         const parsed = QuestionParser
-          ? QuestionParser.parseQuestionBank(result.text, { images: result.images || [] })
-          : { recognized: false, total: 0, counts: zeroTypeCounts(), questions: [], warnings: [], skipped: 0, truncated: false, figureCount: 0 };
+          ? QuestionParser.parseQuestionBank(result.text, {
+              images: result.images || [],
+              formulas: result.formulaImages || [],
+            })
+          : { recognized: false, total: 0, counts: zeroTypeCounts(), questions: [], warnings: [], skipped: 0, truncated: false, figureCount: 0, formulaCount: 0, formulaFillCount: 0 };
         cancelCourseAnalysis();
         fileState = { file, result, detected, parsed, knowledgeAnalysis: null };
         if (parsed.recognized) {
@@ -5551,6 +5774,11 @@
             </div>
           </div>
           <div class="field">
+            <label class="field-label" for="visionModelInput">图片识别模型 <small>可选；留空则沿用上面的模型</small></label>
+            <input class="field-input" id="visionModelInput" name="visionModel" type="text" value="${esc(settings.visionModel || '')}" placeholder="例如 gpt-4o、qwen-vl-max、Qwen2.5-VL" autocomplete="off" spellcheck="false">
+            <p class="field-hint">「图片试卷」会把页面图片发送给这个模型。主模型如果本身支持视觉，可以留空；普通文本模型不能识别图片。</p>
+          </div>
+          <div class="field">
             <label class="field-label" for="apiKeyInput">API Key <small id="apiKeyRequirement">${provider.needsKey ? '必填' : '可留空'}</small></label>
             <div class="input-with-action">
               <input class="field-input" id="apiKeyInput" name="apiKey" type="password" value="${esc(settings.apiKey)}" placeholder="${provider.needsKey ? '粘贴你的 API Key' : '此服务可以留空'}" autocomplete="off" spellcheck="false">
@@ -5671,6 +5899,7 @@
     const provider = providerConfig(providerKey);
     const baseUrl = ($('#baseUrlInput')?.value || '').trim();
     const model = ($('#modelInput')?.value || '').trim();
+    const visionModel = ($('#visionModelInput')?.value || '').trim();
     const apiKey = ($('#apiKeyInput')?.value || '').trim();
     if (!baseUrl) {
       return { ok: false, message: '请填写 Base URL。', focus: $('#baseUrlInput') };
@@ -5684,7 +5913,7 @@
     if (provider.needsKey && !apiKey) {
       return { ok: false, message: `${provider.label} 需要 API Key，请粘贴你的密钥。`, focus: $('#apiKeyInput') };
     }
-    return { ok: true, config: { provider: providerKey, baseUrl, model, apiKey } };
+    return { ok: true, config: { provider: providerKey, baseUrl, model, visionModel, apiKey } };
   }
 
   function attachSettingsPage() {
@@ -6410,7 +6639,7 @@
         return `
           <button class="${classes.join(' ')}" type="button" data-action="select-option" data-value="${question.type === 'judge' ? String(value) : index}" ${result ? 'disabled' : ''} aria-pressed="${pressed}">
             <span class="option-key">${optionLetter(index)}</span>
-            <span class="option-text">${esc(text)}</span>
+            <span class="option-text">${richText(text, question)}</span>
           </button>
         `;
       })
@@ -6429,11 +6658,11 @@
           <div class="feedback-copy">
             <div class="feedback-title">${label} · ${score.earned} / ${score.maxScore} 分</div>
             <div class="feedback-answer">
-              参考答案：<strong>${esc(correctAnswerDisplay(question))}</strong><br>
-              你的作答：<strong>${esc(givenAnswerDisplay(question, result.given))}</strong>
+              参考答案：<strong>${richText(correctAnswerDisplay(question), question)}</strong><br>
+              你的作答：<strong>${richText(givenAnswerDisplay(question, result.given), question)}</strong>
             </div>
             ${essayRubricHtml(question, result.given, true)}
-            <div class="feedback-explain"><strong>解析：</strong>${esc(question.explanation || '暂无解析。')}</div>
+            <div class="feedback-explain"><strong>解析：</strong>${richText(question.explanation || '暂无解析。', question)}</div>
           </div>
         </div>
       `;
@@ -6446,11 +6675,11 @@
           <div class="feedback-answer">
             ${
               result.isCorrect
-                ? `正确答案：<strong>${esc(correctAnswerDisplay(question))}</strong>`
-                : `正确答案：<strong>${esc(correctAnswerDisplay(question))}</strong>　你的答案：<strong>${esc(givenAnswerDisplay(question, result.given))}</strong>`
+                ? `正确答案：<strong>${richText(correctAnswerDisplay(question), question)}</strong>`
+                : `正确答案：<strong>${richText(correctAnswerDisplay(question), question)}</strong>　你的答案：<strong>${richText(givenAnswerDisplay(question, result.given), question)}</strong>`
             }
           </div>
-          <div class="feedback-explain"><strong>解析：</strong>${esc(question.explanation || '暂无解析。')}</div>
+          <div class="feedback-explain"><strong>解析：</strong>${richText(question.explanation || '暂无解析。', question)}</div>
         </div>
       </div>
     `;
@@ -6589,7 +6818,7 @@
               ${questionTypeBadge(question.type)}
               <span class="quiz-index-text">第 ${quiz.index + 1} / ${total} 题</span>
             </div>
-            <h2 class="quiz-stem">${renderStem(question.stem)}</h2>
+            <h2 class="quiz-stem">${renderStem(question.stem, question)}</h2>
             ${questionFiguresHtml(question)}
             ${answerArea}
             ${quizFeedbackHtml(question, result)}
@@ -6991,6 +7220,230 @@
   // ============================================================
   // 路由与页面渲染
   // ============================================================
+  function visionThumbsHtml() {
+    const images = ui.vision.images;
+    if (!images.length) return '';
+    return images
+      .map(
+        (image, index) => `
+          <div class="vision-thumb">
+            <img src="${esc(image.dataUrl)}" alt="${esc(image.name)}" loading="lazy">
+            <div class="vision-thumb-copy">
+              <strong>${esc(image.name)}</strong>
+              <small>${image.width} × ${image.height}</small>
+              <button class="link-btn" type="button" data-vision-remove="${index}">${icon('x')}移除</button>
+            </div>
+          </div>
+        `,
+      )
+      .join('');
+  }
+
+  function renderVisionResult() {
+    const result = ui.vision.result;
+    if (!result) return '';
+    const counts = { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 };
+    for (const question of result.questions) counts[question.type] += 1;
+    return `
+      <section class="settings-card vision-result-card">
+        <div class="settings-card-head">
+          <span class="settings-icon">${icon('eye')}</span>
+          <h2 class="settings-card-title">识别结果</h2>
+        </div>
+        <p class="settings-card-desc">已转成 ${result.questions.length} 道题${result.skipped ? `，另有 ${result.skipped} 道因缺少答案或格式不完整被跳过` : ''}。保存前可以展开核对，公式以 LaTeX 渲染，文字和答案来自模型转录，请以原卷为准。</p>
+        <div class="vision-result-meta">
+          <span class="pill">${esc(result.title)}</span>
+          ${TYPE_ORDER.filter((type) => counts[type] > 0)
+            .map((type) => `<span class="file-question-type">${TYPE_META[type].short} <strong>${counts[type]}</strong> 道</span>`)
+            .join('')}
+        </div>
+        <div class="question-list vision-question-list">
+          ${result.questions
+            .map((question, index) =>
+              questionDetailsHtml({
+                position: index + 1,
+                question,
+                metaHtml: questionTypeBadge(question.type),
+              }),
+            )
+            .join('')}
+        </div>
+        <div class="settings-actions">
+          <span class="field-hint">保存后会出现在「我的题库」，与识别图片无关，可继续编辑或练习。</span>
+          <button class="btn btn-primary" type="button" id="visionSaveBtn">${icon('save')}保存为题库</button>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderVisionPage() {
+    const config = visionConfig();
+    const ready = Vision?.checkVisionReady(config) || { ready: false, text: '图片识别组件没有加载成功，请刷新页面。' };
+    const images = ui.vision.images;
+    const busy = ui.vision.busy;
+    const head = renderPageHead({
+      eyebrow: `${icon('eye')} 图片试卷`,
+      title: '把纸上的题，读进题炼。',
+      desc: '上传试卷页面截图或导出的图片，交给支持视觉的模型转成题目。适合原文件公式无法直接读取、但页面还能看清的情况。',
+    });
+    return `
+      ${head}
+      <div class="vision-layout">
+        <div>
+          <section class="form-card vision-upload-card">
+            <div class="ai-status ${ready.ready ? 'is-ready' : ''}">
+              <span class="status-dot"></span>
+              <span class="ai-status-text">
+                ${esc(ready.text)}
+                <small>${runtime.proxy ? '图片会先在本机压缩，再通过本地服务发送给你配置的模型服务。' : '当前为静态网页版，图片会由浏览器直接发送给模型服务，可能受服务商跨域限制。'}</small>
+              </span>
+            </div>
+            <div class="form-section-title">1. 添加试卷图片 <small>一次最多 ${Vision?.MAX_IMAGES || 6} 张，JPG / PNG / WebP / BMP / GIF</small></div>
+            <input class="hidden" id="visionFileInput" type="file" accept="image/jpeg,image/png,image/webp,image/bmp,image/gif" multiple>
+            <label class="file-drop" id="visionDrop" for="visionFileInput" tabindex="0">
+              <span class="file-drop-icon">${icon('upload')}</span>
+              <span class="file-drop-copy">
+                <strong>点击选择，或把试卷图片拖到这里</strong>
+                <small>同一套试卷的题目页、答案页请一起添加；多套完整试卷也可以分别标成 papers。</small>
+              </span>
+            </label>
+            <div class="vision-thumbs" id="visionThumbs">${visionThumbsHtml()}</div>
+            <div class="file-warning ${ui.vision.error ? '' : 'hidden'}" id="visionError">${esc(ui.vision.error || '')}</div>
+            <div class="settings-actions">
+              <span class="field-hint">${images.length ? `已添加 ${images.length} / ${Vision?.MAX_IMAGES || 6} 张` : '还没有添加图片'}</span>
+              <button class="btn btn-ghost" type="button" id="visionClearBtn" ${!images.length || busy ? 'disabled' : ''}>清空图片</button>
+              <button class="btn btn-primary" type="button" id="visionRunBtn" ${!images.length || busy ? 'disabled' : ''}>${busy ? `${icon('timer')}识别中…` : `${icon('sparkles')}开始识别`}</button>
+            </div>
+          </section>
+          ${renderVisionResult()}
+        </div>
+        <div class="side-stack">
+          <section class="side-card">
+            <div class="side-card-title">${icon('info')} 推荐用法</div>
+            <div class="side-tip"><span>1</span><div><strong>先添加题目：</strong>按试卷顺序上传，尽量保留题号、选项和括号内答案。</div></div>
+            <div class="side-tip"><span>2</span><div><strong>答案页放同一批：</strong>底部参考答案、分套答案要让模型一起看到，否则它会明确跳过找不到答案的题。</div></div>
+            <div class="side-tip"><span>3</span><div><strong>保存前核对：</strong>模型转写公式、上下标和数字可能出错；识别结果只是辅助，不保证与原卷逐字一致。</div></div>
+          </section>
+          <section class="side-card">
+            <div class="side-card-title">${icon('alert')} 识别边界</div>
+            <div class="side-tip"><span>${icon('info')}</span><div>复杂几何图形无法原样重画，模型会尽量用文字描述；扫描模糊、手写公式和倾斜照片的准确率会下降。</div></div>
+            <div class="side-tip"><span>${icon('key')}</span><div>需要在「AI 设置」里填写支持图片输入的模型，例如 gpt-4o、qwen-vl-max 或 Qwen2.5-VL；纯文本模型会报错。</div></div>
+            <div class="side-tip"><span>${icon('shield')}</span><div>图片会发送到你配置的模型服务；如果试卷敏感，请不要上传，或改用本地公式转换方案。</div></div>
+          </section>
+        </div>
+      </div>
+    `;
+  }
+
+  function attachVisionPage() {
+    const input = $('#visionFileInput');
+    const drop = $('#visionDrop');
+    const runBtn = $('#visionRunBtn');
+    const clearBtn = $('#visionClearBtn');
+    const saveBtn = $('#visionSaveBtn');
+    if (!input || !Vision) return;
+
+    const addFiles = async (files) => {
+      if (ui.vision.busy) return;
+      try {
+        const prepared = await Vision.prepareImages(files, ui.vision.images.length);
+        ui.vision.images.push(...prepared);
+        ui.vision.result = null;
+        ui.vision.error = '';
+        renderRoute({ keepScroll: true });
+      } catch (error) {
+        ui.vision.error = Vision.humanizeVisionError(error);
+        renderRoute({ keepScroll: true });
+      }
+    };
+
+    input.addEventListener('change', async (event) => {
+      const files = event.target.files;
+      await addFiles(files);
+    });
+    ['dragenter', 'dragover'].forEach((name) => {
+      drop?.addEventListener(name, (event) => {
+        event.preventDefault();
+        drop.classList.add('is-dragging');
+      });
+    });
+    ['dragleave', 'drop'].forEach((name) => {
+      drop?.addEventListener(name, (event) => {
+        event.preventDefault();
+        drop.classList.remove('is-dragging');
+      });
+    });
+    drop?.addEventListener('drop', (event) => {
+      if (event.dataTransfer?.files?.length) addFiles(event.dataTransfer.files);
+    });
+
+    for (const button of $$('[data-vision-remove]')) {
+      button.addEventListener('click', () => {
+        if (ui.vision.busy) return;
+        const index = Number(button.dataset.visionRemove);
+        ui.vision.images.splice(index, 1);
+        ui.vision.result = null;
+        ui.vision.error = '';
+        renderRoute({ keepScroll: true });
+      });
+    }
+
+    clearBtn?.addEventListener('click', () => {
+      if (ui.vision.busy) return;
+      ui.vision.images = [];
+      ui.vision.result = null;
+      ui.vision.error = '';
+      renderRoute({ keepScroll: true });
+    });
+
+    runBtn?.addEventListener('click', async () => {
+      if (ui.vision.busy) return;
+      const config = visionConfig();
+      if (!config.baseUrl || !config.model) {
+        ui.vision.error = '请先到「AI 设置」填写 Base URL，并填写图片识别模型。';
+        renderRoute({ keepScroll: true });
+        return;
+      }
+      ui.vision.busy = true;
+      ui.vision.error = '';
+      ui.vision.result = null;
+      ui.vision.abort = new AbortController();
+      renderRoute({ keepScroll: true });
+      try {
+        const result = await Vision.recognizeExamImages({
+          images: ui.vision.images,
+          config,
+          proxy: runtime.proxy,
+          signal: ui.vision.abort.signal,
+        });
+        ui.vision.result = result;
+      } catch (error) {
+        ui.vision.error = Vision.humanizeVisionError(error);
+      } finally {
+        ui.vision.busy = false;
+        ui.vision.abort = null;
+        renderRoute({ keepScroll: true });
+      }
+    });
+
+    saveBtn?.addEventListener('click', () => {
+      const result = ui.vision.result;
+      if (!result || !result.questions.length) return;
+      const bank = addGeneratedBank({
+        title: result.title,
+        subject: result.subject,
+        description: `由 ${ui.vision.images.length} 张图片经视觉模型识别整理，共 ${result.questions.length} 道题。请以原卷为准，公式和数字可能有转写误差。`,
+        questions: result.questions,
+        kind: 'vision',
+      });
+      ui.vision.images = [];
+      ui.vision.result = null;
+      ui.vision.error = '';
+      navigate(`bank/${encodeURIComponent(bank.id)}`);
+      toast('图片识别结果已保存为题库', 'success');
+    });
+  }
+
   function parseRoute() {
     const raw = (location.hash || '#/home').replace(/^#\/?/, '');
     if (!raw) return { name: 'home' };
@@ -7005,7 +7458,7 @@
       }
       return { name: 'bank', bankId };
     }
-    if (['home', 'banks', 'courses', 'new', 'wrong', 'stats', 'sync', 'settings'].includes(name)) return { name };
+    if (['home', 'banks', 'courses', 'vision', 'new', 'wrong', 'stats', 'sync', 'settings'].includes(name)) return { name };
     return { name: 'home' };
   }
 
@@ -7048,6 +7501,9 @@
     } else if (route.name === 'courses') {
       html = renderCoursesPage();
       attach = attachCoursesPage;
+    } else if (route.name === 'vision') {
+      html = renderVisionPage();
+      attach = attachVisionPage;
     } else if (route.name === 'new') {
       html = renderNewPage();
       attach = attachNewPage;

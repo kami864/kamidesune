@@ -22,6 +22,9 @@
   const MAX_DOCX_IMAGE_BYTES = 1000 * 1000;
   const MAX_DOCX_IMAGES_TOTAL_BYTES = 2 * 1000 * 1000;
   const MAX_DOCX_IMAGE_UNZIP_BYTES = 8 * 1024 * 1024;
+  const MAX_DOCX_FORMULAS = 900;
+  const MAX_DOCX_FORMULA_BYTES = 2 * 1024 * 1024;
+  const MAX_DOCX_FORMULAS_TOTAL_BYTES = 12 * 1024 * 1024;
   const DOCX_IMAGE_MIME = {
     jpg: 'image/jpeg',
     jpeg: 'image/jpeg',
@@ -30,7 +33,12 @@
     webp: 'image/webp',
     bmp: 'image/bmp',
   };
+  const DOCX_FORMULA_MIME = {
+    wmf: 'image/x-wmf',
+    emf: 'image/x-emf',
+  };
   const RELATIONSHIP_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
   const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'html', 'htm']);
   const SUPPORTED_EXTENSIONS = ['pdf', 'docx', 'doc', 'pptx', 'txt', 'md', 'markdown', 'html', 'htm'];
@@ -417,6 +425,52 @@
     return false;
   }
 
+  function findAncestorByLocalName(node, names) {
+    let current = node?.parentNode;
+    while (current) {
+      if (current.nodeType === 1 && names.includes(current.localName)) return current;
+      current = current.parentNode;
+    }
+    return null;
+  }
+
+  function cssLengthToPixels(value) {
+    const match = String(value || '').trim().match(/^(-?[\d.]+)\s*(pt|px|in|cm|mm)?$/i);
+    if (!match) return 0;
+    const amount = Number(match[1]);
+    if (!Number.isFinite(amount) || amount <= 0) return 0;
+    const unit = (match[2] || 'px').toLowerCase();
+    if (unit === 'pt') return amount * 96 / 72;
+    if (unit === 'in') return amount * 96;
+    if (unit === 'cm') return amount * 96 / 2.54;
+    if (unit === 'mm') return amount * 96 / 25.4;
+    return amount;
+  }
+
+  function docxImageDisplaySize(node) {
+    if (node.localName === 'imagedata') {
+      const shape = findAncestorByLocalName(node, ['shape', 'rect', 'roundrect']);
+      const style = shape?.getAttribute('style') || '';
+      const widthMatch = style.match(/(?:^|;)\s*width\s*:\s*([^;]+)/i);
+      const heightMatch = style.match(/(?:^|;)\s*height\s*:\s*([^;]+)/i);
+      return {
+        width: cssLengthToPixels(widthMatch?.[1]),
+        height: cssLengthToPixels(heightMatch?.[1]),
+      };
+    }
+    if (node.localName === 'blip') {
+      const container = findAncestorByLocalName(node, ['inline', 'anchor']);
+      const extent = container ? Array.from(container.getElementsByTagNameNS('*', 'extent'))[0] : null;
+      const width = Number(extent?.getAttribute('cx') || 0) / 9525;
+      const height = Number(extent?.getAttribute('cy') || 0) / 9525;
+      return {
+        width: Number.isFinite(width) && width > 0 ? width : 0,
+        height: Number.isFinite(height) && height > 0 ? height : 0,
+      };
+    }
+    return { width: 0, height: 0 };
+  }
+
   function collectTrackedText(node, textTag, options = {}) {
     let result = '';
     const skipTags = new Set(options.skipTags || []);
@@ -427,6 +481,24 @@
     const walk = (current) => {
       if (!current || current.nodeType !== 1) return;
       const localName = current.localName;
+      if (options.underlineMarkers && localName === 'r') {
+        const properties = Array.from(current.children).find((child) => child.localName === 'rPr');
+        const underline = properties
+          ? Array.from(properties.children).find((child) => child.localName === 'u')
+          : null;
+        const enabled =
+          Boolean(underline) &&
+          underline.getAttributeNS(WORD_NS, 'val') !== 'none' &&
+          underline.getAttribute('w:val') !== 'none';
+        if (enabled) {
+          result += '[[u]]';
+          for (let child = current.firstChild; child; child = child.nextSibling) {
+            if (child.nodeType === 1) walk(child);
+          }
+          result += '[[/u]]';
+          return;
+        }
+      }
       if (imageRegistry && (localName === 'blip' || localName === 'imagedata')) {
         const relationshipId =
           current.getAttributeNS(RELATIONSHIP_NS, 'embed') ||
@@ -436,7 +508,15 @@
           current.getAttribute('r:id') ||
           current.getAttribute('o:relid');
         const image = relationshipId ? imageRegistry.byId?.get(relationshipId) : null;
-        if (image && !seenImageIds.has(image.id)) {
+        if (!image) return;
+        if (image.kind === 'formula') {
+          const size = docxImageDisplaySize(current);
+          const width = Math.round(size.width * 10) / 10;
+          const height = Math.round(size.height * 10) / 10;
+          if (!image.width && width > 0) image.width = width;
+          if (!image.height && height > 0) image.height = height;
+          result += `[[题炼公式:${image.id}|${width}|${height}]]`;
+        } else if (!seenImageIds.has(image.id)) {
           seenImageIds.add(image.id);
           result += `[[题炼图片:${image.id}]]`;
         }
@@ -494,21 +574,71 @@
     return btoa(binary);
   }
 
+  function bytesToLatin1(bytes, start = 0, end = bytes.length) {
+    let result = '';
+    for (let index = start; index < end; index += 1) result += String.fromCharCode(bytes[index]);
+    return result;
+  }
+
+  function readUint16LE(bytes, offset) {
+    return bytes[offset] | (bytes[offset + 1] << 8);
+  }
+
+  function readUint32LE(bytes, offset) {
+    return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+  }
+
+  // WMF 里除了矢量轮廓，还会保留 MathType 写入的文字记录。
+  // 这些文字可以还原「选择题答案字母」和「公式题号」，但不足以还原复杂公式本身。
+  function extractWmfTextParts(bytes) {
+    const parts = [];
+    if (!bytes || bytes.length < 40) return parts;
+    const isPlaceable = bytes[0] === 0xd7 && bytes[1] === 0xcd && bytes[2] === 0xc6 && bytes[3] === 0x9a;
+    let offset = isPlaceable ? 40 : 0;
+    for (let guard = 0; guard < 5000 && offset + 6 <= bytes.length; guard += 1) {
+      const sizeWords = readUint32LE(bytes, offset);
+      if (sizeWords < 3) break;
+      const recordSize = sizeWords * 2;
+      if (offset + recordSize > bytes.length) break;
+      const type = readUint16LE(bytes, offset + 4);
+      let text = '';
+      if (type === 0x0a32 && recordSize >= 14) {
+        const count = readUint16LE(bytes, offset + 10);
+        const options = readUint16LE(bytes, offset + 12);
+        const textOffset = offset + 14 + (options & 0x0006 ? 8 : 0);
+        const end = Math.min(offset + recordSize, textOffset + count);
+        if (end > textOffset) text = bytesToLatin1(bytes, textOffset, end);
+      } else if (type === 0x0521 && recordSize >= 10) {
+        const count = readUint16LE(bytes, offset + 6);
+        const textOffset = offset + 10 + (count % 2);
+        const end = Math.min(offset + recordSize, textOffset + count);
+        if (end > textOffset) text = bytesToLatin1(bytes, textOffset, end);
+      }
+      if (text) {
+        const cleaned = text.replace(/[\u0000-\u001f]+/g, '').trim();
+        if (cleaned) parts.push(cleaned);
+      }
+      offset += recordSize;
+    }
+    return parts;
+  }
+
   function buildDocxImageRegistry(files) {
     const images = [];
+    const formulas = [];
     const byId = new Map();
     const byTarget = new Map();
     let skipped = 0;
-    let unsupportedImages = 0;
+    let formulaSkipped = 0;
     let totalBytes = 0;
-    const unsupportedTargets = new Set();
+    let formulaTotalBytes = 0;
     const relBytes = files['word/_rels/document.xml.rels'];
-    if (!relBytes) return { images, byId, skipped, unsupportedImages };
+    if (!relBytes) return { images, formulas, byId, skipped, formulaSkipped };
     let relDoc;
     try {
       relDoc = parseXmlDocument(decodeXmlBytes(relBytes), 'Word 图片关系');
     } catch {
-      return { images, byId, skipped, unsupportedImages };
+      return { images, formulas, byId, skipped, formulaSkipped };
     }
     const relationships = Array.from(relDoc.getElementsByTagNameNS('*', 'Relationship'));
     for (const relationship of relationships) {
@@ -524,11 +654,30 @@
         continue;
       }
       const extension = (target.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
-      if (extension === 'wmf' || extension === 'emf') {
-        if (!unsupportedTargets.has(target)) {
-          unsupportedTargets.add(target);
-          unsupportedImages += 1;
+      const formulaMime = DOCX_FORMULA_MIME[extension];
+      if (formulaMime) {
+        const data = files[target];
+        if (!data || !data.length) continue;
+        if (
+          data.length > MAX_DOCX_FORMULA_BYTES ||
+          formulaTotalBytes + data.length > MAX_DOCX_FORMULAS_TOTAL_BYTES ||
+          formulas.length >= MAX_DOCX_FORMULAS
+        ) {
+          formulaSkipped += 1;
+          continue;
         }
+        const formula = {
+          id: formulas.length + 1,
+          kind: 'formula',
+          mime: formulaMime,
+          dataUrl: `data:${formulaMime};base64,${bytesToBase64(data)}`,
+          name: target.split('/').pop() || `公式 ${formulas.length + 1}`,
+          textParts: extension === 'wmf' ? extractWmfTextParts(data) : [],
+        };
+        formulas.push(formula);
+        byTarget.set(target, formula);
+        byId.set(relationshipId, formula);
+        formulaTotalBytes += data.length;
         continue;
       }
       const data = files[target];
@@ -545,6 +694,8 @@
       }
       const image = {
         id: images.length + 1,
+        kind: 'raster',
+        mime,
         dataUrl: `data:${mime};base64,${bytesToBase64(data)}`,
         name: target.split('/').pop() || `图片 ${images.length + 1}`,
       };
@@ -553,7 +704,170 @@
       byId.set(relationshipId, image);
       totalBytes += data.length;
     }
-    return { images, byId, skipped, unsupportedImages };
+    return { images, formulas, byId, skipped, formulaSkipped };
+  }
+
+  function firstXmlChild(node, localName) {
+    if (!node) return null;
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === 1 && child.localName === localName) return child;
+    }
+    return null;
+  }
+
+  function xmlValue(node) {
+    if (!node) return null;
+    return node.getAttributeNS?.(WORD_NS, 'val') ?? node.getAttribute('w:val') ?? node.getAttribute('val');
+  }
+
+  function toRomanNumber(value, upper = true) {
+    let number = Math.max(1, Math.floor(Number(value) || 1));
+    const table = [
+      [1000, 'm'],
+      [900, 'cm'],
+      [500, 'd'],
+      [400, 'cd'],
+      [100, 'c'],
+      [90, 'xc'],
+      [50, 'l'],
+      [40, 'xl'],
+      [10, 'x'],
+      [9, 'ix'],
+      [5, 'v'],
+      [4, 'iv'],
+      [1, 'i'],
+    ];
+    let result = '';
+    for (const [amount, token] of table) {
+      while (number >= amount) {
+        result += token;
+        number -= amount;
+      }
+    }
+    return upper ? result.toUpperCase() : result;
+  }
+
+  function toLetterNumber(value, upper = true) {
+    let number = Math.max(1, Math.floor(Number(value) || 1));
+    let result = '';
+    while (number > 0) {
+      number -= 1;
+      result = String.fromCharCode((upper ? 65 : 97) + (number % 26)) + result;
+      number = Math.floor(number / 26);
+    }
+    return result;
+  }
+
+  function toChineseNumber(value) {
+    let number = Math.max(0, Math.floor(Number(value) || 0));
+    if (number === 0) return '零';
+    const digits = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+    const units = ['', '十', '百', '千'];
+    if (number >= 10000) return String(number);
+    let result = '';
+    let zeroPending = false;
+    for (let position = 3; position >= 0; position -= 1) {
+      const unitValue = 10 ** position;
+      const digit = Math.floor(number / unitValue) % 10;
+      if (digit === 0) {
+        if (result) zeroPending = true;
+        continue;
+      }
+      if (zeroPending) {
+        result += '零';
+        zeroPending = false;
+      }
+      if (position === 1 && digit === 1 && !result) result += units[position];
+      else result += digits[digit] + units[position];
+    }
+    return result;
+  }
+
+  function formatListNumber(value, format) {
+    const number = Math.max(1, Math.floor(Number(value) || 1));
+    if (format === 'upperRoman') return toRomanNumber(number, true);
+    if (format === 'lowerRoman') return toRomanNumber(number, false);
+    if (format === 'upperLetter') return toLetterNumber(number, true);
+    if (format === 'lowerLetter') return toLetterNumber(number, false);
+    if (format === 'chineseCounting' || format === 'chineseCountingThousand' || format === 'chineseLegalSimplified') {
+      return toChineseNumber(number);
+    }
+    if (format === 'decimalEnclosedCircle' || format === 'decimalEnclosedCircleChinese') {
+      return number >= 1 && number <= 20 ? String.fromCharCode(0x245f + number) : String(number);
+    }
+    if (format === 'none') return '';
+    if (format === 'bullet') return '•';
+    return String(number);
+  }
+
+  function buildDocxNumbering(files) {
+    const numberingBytes = files['word/numbering.xml'];
+    if (!numberingBytes) return null;
+    let numberingDoc;
+    try {
+      numberingDoc = parseXmlDocument(decodeXmlBytes(numberingBytes), 'Word 编号');
+    } catch {
+      return null;
+    }
+    const abstracts = new Map();
+    for (const abstract of Array.from(numberingDoc.getElementsByTagNameNS('*', 'abstractNum'))) {
+      const abstractId = abstract.getAttribute('w:abstractNumId') ?? abstract.getAttribute('abstractNumId');
+      if (!abstractId) continue;
+      const levels = new Map();
+      for (const levelNode of Array.from(abstract.children).filter((child) => child.localName === 'lvl')) {
+        const level = Number(xmlValue(levelNode) ?? levelNode.getAttribute('w:ilvl') ?? levelNode.getAttribute('ilvl') ?? 0);
+        levels.set(level, {
+          format: xmlValue(firstXmlChild(levelNode, 'numFmt')) || 'decimal',
+          text: xmlValue(firstXmlChild(levelNode, 'lvlText')) || `%${level + 1}`,
+          start: Math.max(1, Number(xmlValue(firstXmlChild(levelNode, 'start')) || 1)),
+          suffix: xmlValue(firstXmlChild(levelNode, 'suff')) || 'tab',
+          isLgl: xmlValue(firstXmlChild(levelNode, 'isLgl')) === '1',
+        });
+      }
+      abstracts.set(abstractId, levels);
+    }
+    const nums = new Map();
+    for (const numNode of Array.from(numberingDoc.getElementsByTagNameNS('*', 'num'))) {
+      const numId = numNode.getAttribute('w:numId') ?? numNode.getAttribute('numId');
+      const abstractId = xmlValue(firstXmlChild(numNode, 'abstractNumId'));
+      if (!numId || !abstractId) continue;
+      const starts = new Map();
+      for (const override of Array.from(numNode.children).filter((child) => child.localName === 'lvlOverride')) {
+        const level = Number(override.getAttribute('w:ilvl') ?? override.getAttribute('ilvl') ?? 0);
+        const start = Number(xmlValue(firstXmlChild(override, 'startOverride')) || 0);
+        if (start > 0) starts.set(level, start);
+      }
+      nums.set(numId, { abstractId, starts });
+    }
+    const counters = new Map();
+    return {
+      nextLabel(paragraph) {
+        const properties = firstXmlChild(paragraph, 'pPr');
+        const numPr = firstXmlChild(properties, 'numPr');
+        if (!numPr) return '';
+        const numId = xmlValue(firstXmlChild(numPr, 'numId')) || '';
+        if (!numId || numId === '0') return '';
+        const level = Math.max(0, Number(xmlValue(firstXmlChild(numPr, 'ilvl')) || 0));
+        const definition = nums.get(numId);
+        const levels = definition ? abstracts.get(definition.abstractId) : null;
+        if (!levels) return '';
+        const state = counters.get(numId) || [];
+        const levelInfo = levels.get(level) || levels.get(0);
+        if (!levelInfo) return '';
+        state[level] = (Number.isFinite(state[level]) ? state[level] : levelInfo.start - 1) + 1;
+        for (let deeper = level + 1; deeper < 9; deeper += 1) delete state[deeper];
+        counters.set(numId, state);
+        const label = String(levelInfo.text).replace(/%(\d+)/g, (all, rawIndex) => {
+          const targetLevel = Number(rawIndex) - 1;
+          const targetInfo = levels.get(targetLevel) || levelInfo;
+          const targetValue = Number.isFinite(state[targetLevel]) ? state[targetLevel] : targetInfo.start;
+          return formatListNumber(targetValue, targetInfo.isLgl ? 'decimal' : targetInfo.format);
+        });
+        if (!label) return '';
+        if (levelInfo.format === 'bullet' || /[）)、.．:：]\s*$/.test(label)) return `${label} `;
+        return `${label} `;
+      },
+    };
   }
 
   function paragraphTexts(doc, textTag, options = {}) {
@@ -562,7 +876,8 @@
     for (const paragraph of paragraphs) {
       if (hasNestedParagraph(paragraph)) continue;
       const raw = collectTrackedText(paragraph, textTag, options);
-      for (const line of String(raw).split(/\n+/)) {
+      const prefix = options.numbering?.nextLabel(paragraph) || '';
+      for (const line of String(`${prefix}${raw}`).split(/\n+/)) {
         const cleaned = line.replace(/[ \t]+/g, ' ').trim();
         if (cleaned) lines.push(cleaned);
       }
@@ -585,11 +900,15 @@
           if (file.name === 'word/_rels/document.xml.rels') return true;
           if (/^word\/media\//i.test(file.name)) {
             const extension = (file.name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
-            return Boolean(DOCX_IMAGE_MIME[extension]) && file.originalSize <= MAX_DOCX_IMAGE_UNZIP_BYTES;
+            return (
+              Boolean(DOCX_IMAGE_MIME[extension] || DOCX_FORMULA_MIME[extension]) &&
+              file.originalSize <= MAX_DOCX_IMAGE_UNZIP_BYTES
+            );
           }
           return (
             file.name === 'word/document.xml' ||
             file.name === 'docProps/core.xml' ||
+            file.name === 'word/numbering.xml' ||
             /^word\/(header|footer)\d*\.xml$/.test(file.name)
           );
         },
@@ -610,10 +929,13 @@
 
     const documentXml = parseXmlDocument(decodeXmlBytes(files['word/document.xml']), 'Word 正文');
     const imageRegistry = buildDocxImageRegistry(files);
+    const numbering = buildDocxNumbering(files);
     const formulaObjectCount = documentXml.getElementsByTagNameNS('*', 'object').length;
     const bodyLines = paragraphTexts(documentXml, 't', {
       skipTags: ['pPr', 'rPr', 'instrText', 'delText', 'moveFrom', 'moveTo'],
       imageRegistry,
+      numbering,
+      underlineMarkers: true,
     });
 
     let metadata = {};
@@ -663,15 +985,19 @@
       metadataText,
       warnings: [
         ...(imageRegistry.skipped ? [`文件中有 ${imageRegistry.skipped} 张图片超过大小或数量限制，已省略。`] : []),
-        ...(formulaObjectCount || imageRegistry.unsupportedImages
+        ...(imageRegistry.formulaSkipped
+          ? [`文件中有 ${imageRegistry.formulaSkipped} 张公式图片超过大小或数量限制，已省略。`]
+          : []),
+        ...(imageRegistry.formulas.length || formulaObjectCount
           ? [
-              formulaObjectCount
-                ? `检测到 ${formulaObjectCount} 个公式或嵌入对象（如 Word 公式 / WMF 图片），当前无法读取其中的公式内容。公式较多的试卷暂不能完整导入，建议先把公式转为可编辑文字或 LaTeX 后再上传。`
-                : `检测到 ${imageRegistry.unsupportedImages} 张 WMF / EMF 公式图片，浏览器无法读取或显示其中的公式内容。公式较多的试卷暂不能完整导入，建议先把公式转为可编辑文字或 LaTeX 后再上传。`,
+              `检测到 ${imageRegistry.formulas.length || formulaObjectCount} 张 WMF / EMF 公式图（含公式嵌入对象）。浏览器不能直接显示；本地完整版会尝试把公式转成图片并保留在题目中，静态网页版暂无法导入这类公式试卷。`,
             ]
           : []),
       ],
       images: imageRegistry.images,
+      formulaImages: imageRegistry.formulas,
+      formulaCount: imageRegistry.formulas.length,
+      formulaSkipped: imageRegistry.formulaSkipped,
       formulaObjectCount,
     };
   }
@@ -1024,6 +1350,9 @@
       charCount: text.length,
       text,
       images: Array.isArray(result.images) ? result.images : [],
+      formulaImages: Array.isArray(result.formulaImages) ? result.formulaImages : [],
+      formulaCount: Number(result.formulaCount) || 0,
+      formulaSkipped: Number(result.formulaSkipped) || 0,
       formulaObjectCount: result.formulaObjectCount || 0,
       metadata: result.metadata || {},
       metadataText: result.metadataText || '',

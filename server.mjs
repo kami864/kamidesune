@@ -11,7 +11,7 @@ import http from 'node:http';
 import path from 'node:path';
 import os from 'node:os';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const HOST = '127.0.0.1';
 const APP_NAME = '题炼';
-const VERSION = '1.8.2';
+const VERSION = '1.9.0';
 
 const argv = process.argv.slice(2);
 const noOpen = argv.includes('--no-open');
@@ -42,6 +42,7 @@ const PUBLIC_FILES = new Map([
   ['/extractor.js', { file: 'extractor.js', type: 'text/javascript; charset=utf-8' }],
   ['/question-parser.js', { file: 'question-parser.js', type: 'text/javascript; charset=utf-8' }],
   ['/ai.js', { file: 'ai.js', type: 'text/javascript; charset=utf-8' }],
+  ['/vision.js', { file: 'vision.js', type: 'text/javascript; charset=utf-8' }],
   ['/app.js', { file: 'app.js', type: 'text/javascript; charset=utf-8' }],
   ['/sakura-click.js', { file: 'sakura-click.js', type: 'text/javascript; charset=utf-8' }],
   ['/favicon.svg', { file: 'favicon.svg', type: 'image/svg+xml' }],
@@ -51,6 +52,9 @@ const PUBLIC_FILES = new Map([
 
 const MAX_BODY_BYTES = 1_500_000;
 const MAX_WORD_BYTES = 35 * 1024 * 1024;
+const MAX_FORMULA_BODY_BYTES = 24 * 1024 * 1024;
+const MAX_FORMULA_ITEMS = 900;
+const MAX_VISION_BODY_BYTES = 28 * 1024 * 1024;
 const AI_TIMEOUT_MS = 150_000;
 const LAN_HOST = '0.0.0.0';
 const LAN_MAX_PAYLOAD_BYTES = 9 * 1024 * 1024;
@@ -110,6 +114,156 @@ async function readBinaryBody(req, limit) {
   return Buffer.concat(chunks);
 }
 
+function validateChatMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return '缺少对话内容。';
+  if (messages.length > 24) return '对话内容过长。';
+  let messageSize = 0;
+  let imageCount = 0;
+  for (const message of messages) {
+    if (!message || !['system', 'user', 'assistant'].includes(message.role)) return '对话内容格式不正确。';
+    if (typeof message.content === 'string') {
+      messageSize += message.content.length;
+      continue;
+    }
+    if (!Array.isArray(message.content) || message.role === 'assistant') return '对话内容格式不正确。';
+    for (const part of message.content) {
+      if (!part || typeof part !== 'object') return '对话内容格式不正确。';
+      if (part.type === 'text' && typeof part.text === 'string') {
+        messageSize += part.text.length;
+        continue;
+      }
+      if (part.type === 'image_url' && typeof part.image_url?.url === 'string') {
+        const url = part.image_url.url;
+        if (!/^data:image\/(?:png|jpe?g|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(url)) {
+          return '图片格式不正确，图片识别仅支持 PNG、JPG、WebP 或 GIF。';
+        }
+        if (url.length > 8 * 1024 * 1024) return '单张图片太大，请压缩后重试。';
+        imageCount += 1;
+        messageSize += url.length;
+        continue;
+      }
+      return '图片消息格式不正确。';
+    }
+  }
+  if (messageSize > MAX_VISION_BODY_BYTES - 512 * 1024) return '输入内容太长，请减少图片数量或压缩图片后重试。';
+  if (imageCount > 16) return '一次最多识别 16 张图片，请分批上传。';
+  return '';
+}
+
+function runCommand(command, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      reject(Object.assign(new Error('公式转换超时，请减少公式数量后重试。'), { statusCode: 504 }));
+    }, timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < 20000) stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 20000) stderr += chunk.toString('utf8');
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+async function handleConvertFormulas(req, res) {
+  if (req.method !== 'POST') {
+    res.writeHead(405, { Allow: 'POST' });
+    res.end('Method Not Allowed');
+    return;
+  }
+  if (process.platform !== 'win32') {
+    return sendError(res, 501, 'WMF / EMF 公式转换目前只支持 Windows 本地版。', { code: 'FORMULA_CONVERTER_UNAVAILABLE' });
+  }
+  let body;
+  try {
+    body = JSON.parse(await readBody(req, MAX_FORMULA_BODY_BYTES, '公式图片总量太大，无法转换。'));
+  } catch (error) {
+    return sendError(res, error.statusCode || 400, error.statusCode ? error.message : '请求格式不正确，应为 JSON。');
+  }
+  const rawItems = Array.isArray(body?.items) ? body.items : [];
+  if (!rawItems.length) return sendError(res, 400, '没有需要转换的公式图片。');
+  if (rawItems.length > MAX_FORMULA_ITEMS) {
+    return sendError(res, 413, `一次最多转换 ${MAX_FORMULA_ITEMS} 张公式图片，请减少文件内容后重试。`);
+  }
+  const items = [];
+  for (const raw of rawItems) {
+    const id = typeof raw?.id === 'number' || typeof raw?.id === 'string' ? raw.id : '';
+    const dataUrl = typeof raw?.dataUrl === 'string' ? raw.dataUrl.trim() : '';
+    const match = dataUrl.match(/^data:(image\/(?:x-wmf|x-emf));base64,([a-z0-9+/=\s]+)$/i);
+    if (!match) return sendError(res, 400, '公式图片数据格式不正确，仅支持 WMF / EMF。');
+    const base64 = match[2].replace(/\s+/g, '');
+    const bytes = Buffer.from(base64, 'base64');
+    if (bytes.length > 2 * 1024 * 1024) return sendError(res, 413, '单张公式图片超过 2 MB，无法转换。');
+    items.push({
+      id,
+      mime: match[1].toLowerCase(),
+      width: Number(raw?.width) || 0,
+      height: Number(raw?.height) || 0,
+      base64,
+    });
+  }
+
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'tilian-formula-'));
+  const inputFile = path.join(tempDir, 'input.json');
+  const outputFile = path.join(tempDir, 'output.json');
+  const script = path.join(ROOT, 'formula-converter.ps1');
+  try {
+    await writeFile(inputFile, JSON.stringify({ items }), 'utf8');
+    const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const result = await runCommand(
+      powershell,
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script,
+        '-InputFile',
+        inputFile,
+        '-OutputFile',
+        outputFile,
+      ],
+      150000,
+    );
+    if (result.code !== 0) {
+      const detail = String(result.stderr || result.stdout || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      return sendError(res, 500, `公式转换失败${detail ? `：${detail}` : '。'}`, { code: 'FORMULA_CONVERSION_FAILED' });
+    }
+    let output;
+    try {
+      output = JSON.parse(await readFile(outputFile, 'utf8'));
+    } catch {
+      return sendError(res, 500, '公式转换组件没有返回有效结果。', { code: 'FORMULA_CONVERSION_EMPTY' });
+    }
+    return sendJson(res, 200, { ok: true, items: Array.isArray(output.items) ? output.items : [] });
+  } catch (error) {
+    return sendError(res, error.statusCode || 500, error.message || '公式转换失败。', { code: 'FORMULA_CONVERSION_FAILED' });
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 function normalizeChatEndpoint(baseUrl) {
   let url;
   try {
@@ -141,7 +295,7 @@ function cleanUpstreamMessage(rawMessage, apiKey) {
 async function handleChat(req, res) {
   let body;
   try {
-    body = JSON.parse(await readBody(req));
+    body = JSON.parse(await readBody(req, MAX_VISION_BODY_BYTES, '请求内容太大，请减少图片数量或压缩图片后重试。'));
   } catch (error) {
     if (error.statusCode) return sendError(res, error.statusCode, error.message);
     return sendError(res, 400, '请求格式不正确，应为 JSON。');
@@ -152,22 +306,8 @@ async function handleChat(req, res) {
   if (!model || typeof model !== 'string') {
     return sendError(res, 400, '缺少模型名称，请先在「AI 设置」中填写模型。');
   }
-  if (!Array.isArray(messages) || messages.length === 0) {
-    return sendError(res, 400, '缺少对话内容。');
-  }
-  if (messages.length > 24) {
-    return sendError(res, 400, '对话内容过长。');
-  }
-  let messageSize = 0;
-  for (const message of messages) {
-    if (!message || !['system', 'user', 'assistant'].includes(message.role) || typeof message.content !== 'string') {
-      return sendError(res, 400, '对话内容格式不正确。');
-    }
-    messageSize += message.content.length;
-  }
-  if (messageSize > 90_000) {
-    return sendError(res, 400, '输入内容太长，请精简资料后重试。');
-  }
+  const messageProblem = validateChatMessages(messages);
+  if (messageProblem) return sendError(res, 400, messageProblem);
 
   let endpoint;
   try {
@@ -653,6 +793,8 @@ async function handleRequest(req, res) {
       app: APP_NAME,
       version: VERSION,
       proxy: true,
+      formulaConversion: process.platform === 'win32',
+      visionProxy: true,
       time: new Date().toISOString(),
     });
   }
@@ -681,6 +823,19 @@ async function handleRequest(req, res) {
     } catch (error) {
       if (!res.headersSent) {
         sendError(res, 500, `本地服务处理请求时出错：${error.message}`);
+      } else {
+        res.end();
+      }
+    }
+    return;
+  }
+
+  if (pathname === '/api/convert-formulas') {
+    try {
+      await handleConvertFormulas(req, res);
+    } catch (error) {
+      if (!res.headersSent) {
+        sendError(res, error.statusCode || 500, `本地服务处理公式时出错：${error.message}`);
       } else {
         res.end();
       }
