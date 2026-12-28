@@ -6,11 +6,12 @@
 (function () {
   'use strict';
 
-  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill'];
-  const TYPE_LABELS = { single: '单选题', multi: '多选题', judge: '判断题', fill: '填空题' };
+  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill', 'essay'];
+  const TYPE_LABELS = { single: '单选题', multi: '多选题', judge: '判断题', fill: '填空题', essay: '大题' };
   const DIFFICULTY_LABELS = { easy: '简单', medium: '中等', hard: '困难' };
   const MAX_QUESTION_COUNT = 100;
   const MAX_BATCH_SIZE = 20;
+  const ESSAY_BATCH_SIZE = 8;
 
   class AIError extends Error {
     constructor(message, options = {}) {
@@ -34,10 +35,25 @@
     return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
   }
 
-  function allocateTypes(count, types) {
+  function normalizeTypeCounts(typeCounts, types = TYPE_ORDER) {
+    if (!typeCounts || typeof typeCounts !== 'object' || Array.isArray(typeCounts)) return null;
     const allowed = TYPE_ORDER.filter((type) => types.includes(type));
-    const quotas = { single: 0, multi: 0, judge: 0, fill: 0 };
+    const quotas = { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 };
+    let total = 0;
+    for (const type of allowed) {
+      const value = Math.max(0, Math.floor(Number(typeCounts[type]) || 0));
+      quotas[type] = value;
+      total += value;
+    }
+    return total > 0 ? quotas : null;
+  }
+
+  function allocateTypes(count, types, typeCounts = null) {
+    const allowed = TYPE_ORDER.filter((type) => types.includes(type));
+    const quotas = { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 };
     if (!allowed.length) return quotas;
+    const fixed = normalizeTypeCounts(typeCounts, allowed);
+    if (fixed) return fixed;
     const base = Math.floor(count / allowed.length);
     let remainder = count % allowed.length;
     for (const type of allowed) {
@@ -470,16 +486,29 @@
     title,
     count,
     types,
+    typeCounts = null,
     difficulty,
     material = '',
     fileName = '',
     courseHint = '',
     existingQuestions = [],
   }) {
-    const normalizedCount = normalizeQuestionCount(count);
-    const allowedTypes = TYPE_ORDER.filter((type) => types.includes(type));
+    const typeList = Array.isArray(types) ? types : [];
+    const fixedTypeCounts = normalizeTypeCounts(typeCounts, typeList);
+    const allowedTypes = fixedTypeCounts
+      ? TYPE_ORDER.filter((type) => fixedTypeCounts[type] > 0)
+      : TYPE_ORDER.filter((type) => typeList.includes(type));
     if (!allowedTypes.length) {
       throw new AIError('请至少选择一种题型。', { code: 'AI_NO_TYPES' });
+    }
+    const normalizedCount = fixedTypeCounts
+      ? TYPE_ORDER.reduce((sum, type) => sum + fixedTypeCounts[type], 0)
+      : normalizeQuestionCount(count);
+    if (fixedTypeCounts && normalizedCount > MAX_QUESTION_COUNT) {
+      throw new AIError('题目数量超过上限。', {
+        code: 'AI_COUNT_LIMIT',
+        userMessage: `单次最多生成 ${MAX_QUESTION_COUNT} 道题，请调低各题型数量后再试。`,
+      });
     }
     const materialText = String(material || '').trim();
     const promptText = String(prompt || '').trim();
@@ -490,7 +519,7 @@
         userMessage: '请先输入题目、主题或知识点。',
       });
     }
-    const quotas = allocateTypes(normalizedCount, allowedTypes);
+    const quotas = allocateTypes(normalizedCount, allowedTypes, fixedTypeCounts);
     const quotaText = allowedTypes.map((type) => `${TYPE_LABELS[type]} ${quotas[type]} 道`).join('、');
     const difficultyLabel = DIFFICULTY_LABELS[difficulty] || DIFFICULTY_LABELS.medium;
 
@@ -515,6 +544,11 @@
         '{"type":"fill","stem":"含 ____ 的填空题题干","answer":["参考答案","可接受的同义答案"],"explanation":"解析"}',
       );
     }
+    if (allowedTypes.includes('essay')) {
+      schemaItems.push(
+        '{"type":"essay","stem":"大题题干","answer":"完整参考答案","keywords":[{"text":"关键词或关键步骤一","alternatives":["可接受同义表述"],"points":5},{"text":"关键词或关键步骤二","alternatives":[],"points":5}],"maxScore":10,"explanation":"评分说明"}',
+      );
+    }
 
     const typeNotes = [];
     if (allowedTypes.includes('single')) {
@@ -535,12 +569,17 @@
         '- fill：题干用 ____ 表示唯一的一个空；answer 是可接受答案组成的数组，第一个写最标准的答案；答案要简短、唯一、没有歧义。',
       );
     }
+    if (allowedTypes.includes('essay')) {
+      typeNotes.push(
+        '- essay：answer 是完整参考答案；keywords 是 3 到 5 个关键词或关键步骤，每项包含 text、alternatives（同义表述数组，可为空数组）和 points（正整数）；各评分点 points 合计 10 分。',
+      );
+    }
 
     const system = [
       '你是一位严谨、经验丰富的中文命题老师。',
       '你的任务是围绕用户提供的题目、主题、知识点或课程文件，命制可用于反复练习的题目。',
       '如果用户提供的是从课程文件中提取的资料，请先判断它属于哪门课程，再围绕该课程的核心知识点和资料内容出题。',
-      '你必须保证知识准确、题干清楚无歧义、答案明确；多选题可以有多个正确选项。',
+      '你必须保证知识准确、题干清楚无歧义、答案明确；多选题可以有多个正确选项，大题要给出可评分的关键词或关键步骤。',
       '你只输出一个严格合法的 JSON 对象，不输出 Markdown 代码块、注释或任何额外说明。',
     ].join('\n');
 
@@ -572,9 +611,10 @@
           '5. 多选题必须有 4 到 6 个选项，至少 2 个正确选项、至少 1 个错误选项；answer 是正确选项下标组成的数组，按升序排列；不要使用“以上都对”“以上都不对”这类选项。',
           '6. 判断题的陈述必须明确，答案为 true 或 false。',
           '7. 填空题每题只挖一个空，用 ____ 表示；答案要简短、唯一，可给出可接受的同义答案。',
-          '8. 解析简洁说明正确答案的理由，或指出常见误区。',
-          '9. 不要编造资料中没有依据的事实；如果资料不足以支持相应数量，就生成你能保证准确的题目，不要用低质量题目凑数。',
-          '10. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
+          '8. 大题必须能通过文字作答；给出完整参考答案，并用 keywords 列出 3 到 5 个关键词或关键步骤，各评分点 points 合计 10 分。',
+          '9. 解析简洁说明正确答案的理由，或指出常见误区。',
+          '10. 不要编造资料中没有依据的事实；如果资料不足以支持相应数量，就生成你能保证准确的题目，不要用低质量题目凑数。',
+          '11. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
         ]
       : [
           '1. 题目必须准确、清晰，覆盖输入内容中的不同知识点，避免多道题只是换一种说法重复考查同一个点。',
@@ -583,9 +623,10 @@
           '4. 多选题必须有 4 到 6 个选项，至少 2 个正确选项、至少 1 个错误选项；answer 是正确选项下标组成的数组，按升序排列；不要使用“以上都对”“以上都不对”这类选项。',
           '5. 判断题的陈述必须明确，答案为 true 或 false。',
           '6. 填空题每题只挖一个空，用 ____ 表示；答案要简短、唯一，可给出可接受的同义答案。',
-          '7. 解析简洁说明正确答案的理由，或指出常见误区。',
-          '8. 不要编造输入中无法确定的事实；如果输入内容不足以支持相应数量的题目，就生成你能保证准确的题目，不要用低质量题目凑数。',
-          '9. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
+          '7. 大题必须能通过文字作答；给出完整参考答案，并用 keywords 列出 3 到 5 个关键词或关键步骤，各评分点 points 合计 10 分。',
+          '8. 解析简洁说明正确答案的理由，或指出常见误区。',
+          '9. 不要编造输入中无法确定的事实；如果输入内容不足以支持相应数量的题目，就生成你能保证准确的题目，不要用低质量题目凑数。',
+          '10. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
         ];
 
     const existingLines = [];
@@ -880,6 +921,21 @@
     if (value.includes('单选') || ['single', 'single_choice', 'choice', 'mcq'].includes(value)) return 'single';
     if (value.includes('判断') || ['judge', 'true_false', 'truefalse', 'tf', 'boolean'].includes(value)) return 'judge';
     if (value.includes('填空') || ['fill', 'blank', 'fill_blank', 'cloze', 'completion'].includes(value)) return 'fill';
+    if (
+      value.includes('大题') ||
+      value.includes('主观') ||
+      value.includes('简答') ||
+      value.includes('论述') ||
+      value.includes('问答') ||
+      value.includes('材料题') ||
+      value.includes('分析题') ||
+      value.includes('计算题') ||
+      value.includes('证明题') ||
+      value.includes('作文') ||
+      ['essay', 'subjective', 'short_answer', 'shortanswer', 'open_ended', 'openended', 'written', 'free_response', 'question_answer'].includes(value)
+    ) {
+      return 'essay';
+    }
     return '';
   }
 
@@ -1019,6 +1075,194 @@
     return [...new Set(indexes.filter((index) => Number.isInteger(index) && index >= 0 && index < originalOptions.length))].sort((a, b) => a - b);
   }
 
+  function allocateScorePoints(total, count) {
+    const safeCount = Math.max(1, count);
+    const safeTotal = Math.max(safeCount, Math.round(Number(total) || 0));
+    const base = Math.floor(safeTotal / safeCount);
+    let remainder = safeTotal % safeCount;
+    return Array.from({ length: safeCount }, () => {
+      const value = base + (remainder > 0 ? 1 : 0);
+      if (remainder > 0) remainder -= 1;
+      return value;
+    });
+  }
+
+  function cleanEssayKeyword(text) {
+    return String(text || '')
+      .replace(/^(?:[（(]?\s*\d{1,2}\s*[)）、.．]\s*)/, '')
+      .replace(/^[①-⑩]\s*/, '')
+      .replace(/^(?:答出|答到|写出|提到|包含|说明|指出|给出|讲到|强调)\s*/, '')
+      .replace(/[（(\[]?\s*\d+(?:\.\d+)?\s*分\s*[）)\]]?/g, ' ')
+      .replace(/^[：:，,。；;、\-\s]+|[：:，,。；;、\-\s]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+  }
+
+  function normalizeEssayAnswerText(raw) {
+    let value =
+      raw.answer ??
+      raw.referenceAnswer ??
+      raw.reference_answer ??
+      raw.standardAnswer ??
+      raw.standard_answer ??
+      raw.modelAnswer ??
+      raw.sampleAnswer ??
+      raw.reference ??
+      '';
+    if (Array.isArray(value)) {
+      value = value
+        .map((item) =>
+          item && typeof item === 'object'
+            ? String(item.text ?? item.content ?? item.value ?? '').trim()
+            : String(item ?? '').trim(),
+        )
+        .filter(Boolean)
+        .join('\n');
+    } else if (value && typeof value === 'object') {
+      value = value.text ?? value.content ?? value.answer ?? '';
+    }
+    return String(value ?? '').trim().slice(0, 3000);
+  }
+
+  function splitEssayItems(source) {
+    let text = String(source || '')
+      .replace(/(?:^|\n)\s*(?:\d{1,2}|[一二三四五六七八九十]+)\s*[.、．)）]\s*/g, '\n')
+      .replace(/(?:^|\n)\s*[（(]\s*\d{1,2}\s*[)）]\s*/g, '\n')
+      .replace(/(?:本题|满分|总分|共)\s*\d+(?:\.\d+)?\s*分/g, ' ');
+    const pieces = [];
+    for (const chunk of text.split(/\n|[；;]|→|->/)) {
+      const trimmed = chunk.trim();
+      if (!trimmed) continue;
+      const tokens = trimmed.split(/[、，,]/).map((item) => item.trim()).filter(Boolean);
+      if (tokens.length > 1 && tokens.every((item) => item.length <= 24)) {
+        pieces.push(...tokens);
+      } else {
+        pieces.push(trimmed);
+      }
+    }
+    return pieces;
+  }
+
+  function normalizeEssayKeywords(raw, answerText, maxScoreRaw) {
+    const sourceValues = [
+      raw.keywords,
+      raw.key_words,
+      raw.keyPoints,
+      raw.key_points,
+      raw.keySteps,
+      raw.key_steps,
+      raw.scoringPoints,
+      raw.scoring_points,
+      raw.scoringCriteria,
+      raw.scoring_criteria,
+      raw.rubric,
+      raw.score_points,
+      raw.steps,
+    ];
+    let rawKeywords = sourceValues.find((value) => value !== undefined && value !== null && value !== '');
+    let sourceText = '';
+    let perPoint = 0;
+    if (typeof rawKeywords === 'string') {
+      sourceText = rawKeywords;
+      const perMatch = sourceText.match(/每(?:点|项|个|答对一点|答对一项|答出一个)?\s*(\d+(?:\.\d+)?)\s*分/);
+      if (perMatch) {
+        perPoint = Number(perMatch[1]) || 0;
+        sourceText = sourceText.replace(perMatch[0], ' ');
+      }
+      rawKeywords = splitEssayItems(sourceText);
+    } else if (Array.isArray(rawKeywords)) {
+      rawKeywords = rawKeywords.slice();
+    } else if (rawKeywords && typeof rawKeywords === 'object') {
+      rawKeywords = Object.values(rawKeywords);
+    } else {
+      rawKeywords = [];
+    }
+
+    const items = [];
+    const seen = new Set();
+    for (const entry of rawKeywords) {
+      let text = '';
+      let points = 0;
+      let alternatives = [];
+      if (entry && typeof entry === 'object') {
+        text = cleanEssayKeyword(
+          entry.text ?? entry.keyword ?? entry.step ?? entry.name ?? entry.point ?? entry.content ?? entry.title ?? '',
+        );
+        points = Number(entry.points ?? entry.score ?? entry.value ?? entry.pointValue ?? entry.point_value) || 0;
+        alternatives = entry.alternatives ?? entry.aliases ?? entry.synonyms ?? entry.accept ?? entry.acceptable ?? [];
+      } else {
+        const source = String(entry ?? '').trim();
+        const pointMatch = source.match(/(\d+(?:\.\d+)?)\s*分/);
+        if (pointMatch) points = Number(pointMatch[1]) || 0;
+        text = cleanEssayKeyword(source);
+      }
+      if (!text) continue;
+      if (!(points > 0) && perPoint > 0) points = perPoint;
+      let altList = [];
+      if (Array.isArray(alternatives)) {
+        altList = alternatives
+          .map((item) =>
+            item && typeof item === 'object'
+              ? String(item.text ?? item.content ?? item.value ?? '').trim()
+              : String(item ?? '').trim(),
+          )
+          .filter(Boolean);
+      } else if (typeof alternatives === 'string') {
+        altList = alternatives.split(/[、,，;；|/]/).map((item) => item.trim()).filter(Boolean);
+      }
+      const normalizedText = normalizeForMatch(text);
+      if (!normalizedText || seen.has(normalizedText)) continue;
+      seen.add(normalizedText);
+      items.push({
+        text,
+        alternatives: [...new Set(altList.map(cleanEssayKeyword).filter((item) => item && normalizeForMatch(item) !== normalizedText))].slice(0, 5),
+        points: points > 0 ? points : 0,
+      });
+      if (items.length >= 10) break;
+    }
+
+    if (!items.length && answerText) {
+      const clauses = [];
+      for (const chunk of String(answerText).split(/\n|。|！|？|!|\?|；|;|→|->|\|/)) {
+        for (const part of chunk.split(/[，,]/)) {
+          const text = cleanEssayKeyword(part.replace(/^(?:答|参考答案|答案)\s*[：:]\s*/, ''));
+          const key = normalizeForMatch(text);
+          if (text.length < 2 || !key || clauses.some((item) => normalizeForMatch(item.text) === key)) continue;
+          clauses.push({ text, alternatives: [], points: 0 });
+          if (clauses.length >= 8) break;
+        }
+        if (clauses.length >= 8) break;
+      }
+      items.push(...clauses);
+    }
+    if (!items.length) return { keywords: [], maxScore: 0 };
+
+    const hint = Math.max(0, Math.round(Number(maxScoreRaw) || 0));
+    let explicitSum = 0;
+    for (const item of items) {
+      if (item.points > 0) explicitSum += item.points;
+    }
+    const missing = items.filter((item) => !(item.points > 0));
+    if (missing.length) {
+      const target = Math.max(hint || 10, explicitSum + missing.length);
+      const allocated = allocateScorePoints(target - explicitSum, missing.length);
+      missing.forEach((item, index) => {
+        item.points = allocated[index];
+      });
+    }
+    for (const item of items) item.points = Math.max(1, Math.round(item.points));
+    const keywords = items.map((item) => ({
+      text: item.text,
+      alternatives: item.alternatives,
+      points: item.points,
+    }));
+    return {
+      keywords,
+      maxScore: keywords.reduce((sum, item) => sum + item.points, 0),
+    };
+  }
+
   function normalizeQuestion(raw, allowedTypes) {
     if (!raw || typeof raw !== 'object') return null;
     let type = normalizeType(raw.type);
@@ -1028,6 +1272,18 @@
         type = Array.isArray(inferredAnswer) && inferredAnswer.length > 1 ? 'multi' : 'single';
       }
       else if (typeof raw.answer === 'boolean') type = 'judge';
+      else if (
+        raw.keywords ||
+        raw.keyPoints ||
+        raw.key_points ||
+        raw.keySteps ||
+        raw.key_steps ||
+        raw.rubric ||
+        raw.scoringPoints ||
+        raw.referenceAnswer
+      ) {
+        type = 'essay';
+      }
       else if (Array.isArray(raw.answer)) type = 'fill';
     }
     if (!type || !allowedTypes.includes(type)) return null;
@@ -1113,6 +1369,22 @@
         type: 'judge',
         stem,
         answer,
+        explanation,
+      };
+    }
+
+    if (type === 'essay') {
+      const answerText = normalizeEssayAnswerText(raw);
+      const maxScoreRaw = raw.maxScore ?? raw.max_score ?? raw.totalScore ?? raw.total_score ?? raw.score ?? 10;
+      const parsedKeywords = normalizeEssayKeywords(raw, answerText, maxScoreRaw);
+      if (!parsedKeywords.keywords.length) return null;
+      return {
+        id: localId('q'),
+        type: 'essay',
+        stem,
+        answer: answerText || parsedKeywords.keywords.map((item) => item.text).join('；'),
+        keywords: parsedKeywords.keywords,
+        maxScore: parsedKeywords.maxScore,
         explanation,
       };
     }
@@ -1232,14 +1504,21 @@
     title,
     count,
     types,
+    typeCounts = null,
     difficulty,
     config,
     proxy,
     signal,
     onProgress = null,
   }) {
-    const normalizedCount = normalizeQuestionCount(count);
-    const allowedTypes = TYPE_ORDER.filter((type) => types.includes(type));
+    const typeList = Array.isArray(types) ? types : [];
+    const fixedTypeCounts = normalizeTypeCounts(typeCounts, typeList);
+    const allowedTypes = fixedTypeCounts
+      ? TYPE_ORDER.filter((type) => fixedTypeCounts[type] > 0)
+      : TYPE_ORDER.filter((type) => typeList.includes(type));
+    const normalizedCount = fixedTypeCounts
+      ? TYPE_ORDER.reduce((sum, type) => sum + fixedTypeCounts[type], 0)
+      : normalizeQuestionCount(count);
     const hasPrompt = Boolean(prompt && String(prompt).trim());
     const hasMaterial = Boolean(material && String(material).trim());
     if (!hasPrompt && !hasMaterial) {
@@ -1254,17 +1533,39 @@
         userMessage: '请至少选择一种题型。',
       });
     }
+    if (fixedTypeCounts && normalizedCount > MAX_QUESTION_COUNT) {
+      throw new AIError('题目数量超过上限。', {
+        code: 'AI_COUNT_LIMIT',
+        userMessage: `单次最多生成 ${MAX_QUESTION_COUNT} 道题，请调低各题型数量后再试。`,
+      });
+    }
+    const quotas = allocateTypes(normalizedCount, allowedTypes, fixedTypeCounts);
 
     // 一次让模型生成 100 题容易超出输出长度被截断。
     // 题目较多时自动拆成多批，再合并并去重，界面会收到进度回调。
-    if (normalizedCount > MAX_BATCH_SIZE) {
+    const batchLimit = allowedTypes.includes('essay') ? ESSAY_BATCH_SIZE : MAX_BATCH_SIZE;
+    if (normalizedCount > batchLimit) {
       const questions = [];
       const seen = new Set();
       let firstResult = null;
       let batchIndex = 0;
-      const batchTotal = Math.ceil(normalizedCount / MAX_BATCH_SIZE);
-      for (let remaining = normalizedCount; remaining > 0; remaining -= MAX_BATCH_SIZE) {
-        const batchCount = Math.min(MAX_BATCH_SIZE, remaining);
+      const batchTotal = Math.ceil(normalizedCount / batchLimit);
+      const remainingQuotas = allocateTypes(normalizedCount, allowedTypes, fixedTypeCounts);
+      let remainingTotal = normalizedCount;
+      while (remainingTotal > 0) {
+        let capacity = batchLimit;
+        const batchQuotas = { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 };
+        for (const type of allowedTypes) {
+          if (capacity <= 0) break;
+          const take = Math.min(remainingQuotas[type], capacity);
+          batchQuotas[type] = take;
+          remainingQuotas[type] -= take;
+          capacity -= take;
+        }
+        const batchTypes = TYPE_ORDER.filter((type) => batchQuotas[type] > 0);
+        const batchCount = TYPE_ORDER.reduce((sum, type) => sum + batchQuotas[type], 0);
+        if (!batchTypes.length || batchCount <= 0) break;
+        remainingTotal -= batchCount;
         batchIndex += 1;
         const batch = await generateQuestionsWithAI({
           prompt,
@@ -1274,7 +1575,8 @@
           existingQuestions,
           title,
           count: batchCount,
-          types: allowedTypes,
+          types: batchTypes,
+          typeCounts: batchQuotas,
           difficulty,
           config,
           proxy,
@@ -1317,6 +1619,7 @@
         }),
         questions: selected,
         requested: normalizedCount,
+        typeCounts: quotas,
         warning:
           selected.length < normalizedCount
             ? `模型只返回了 ${selected.length} 道不重复的完整题目，少于你要求的 ${normalizedCount} 道。可以再生成一次补充。`
@@ -1329,6 +1632,7 @@
       title,
       count: normalizedCount,
       types: allowedTypes,
+      typeCounts: fixedTypeCounts,
       difficulty,
       material,
       fileName,
@@ -1384,6 +1688,7 @@
       description,
       questions,
       requested: normalizedCount,
+      typeCounts: quotas,
       warning:
         questions.length < normalizedCount
           ? `模型只返回了 ${questions.length} 道完整题目，少于你要求的 ${normalizedCount} 道。可以再生成一次补充。`
@@ -1466,6 +1771,7 @@
     normalizeKnowledgeAnalysis,
     normalizeAiQuestions,
     normalizeQuestion,
+    normalizeTypeCounts,
     normalizeWeakAnalysis,
     parseModelJson,
     testConnection,

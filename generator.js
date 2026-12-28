@@ -1,7 +1,7 @@
 /*
  * 题炼 · 本地资料出题引擎
  * 不联网、不调用模型：从粘贴的资料中提取关键句和术语，
- * 生成填空、单选（完形选择）和判断题。
+ * 生成填空、单选、多选、判断和大题。
  *
  * 说明：这是基于规则的轻量引擎，适合快速自测；
  * 生成的题目会附带原文，建议对照原文核对。
@@ -9,7 +9,7 @@
 (function () {
   'use strict';
 
-  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill'];
+  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill', 'essay'];
   const MAX_QUESTION_COUNT = 100;
 
   const BAD_EDGE = new Set(
@@ -56,10 +56,24 @@
     'both', 'same', 'different', 'first', 'second', 'third', 'most', 'such', 'only', 'very',
   ]);
 
-  function allocateTypes(count, types) {
+  function normalizeTypeCounts(typeCounts, allowedTypes) {
+    if (!typeCounts || typeof typeCounts !== 'object' || Array.isArray(typeCounts)) return null;
+    const quotas = { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 };
+    let total = 0;
+    for (const type of allowedTypes) {
+      const value = Math.max(0, Math.floor(Number(typeCounts[type]) || 0));
+      quotas[type] = value;
+      total += value;
+    }
+    return total > 0 ? quotas : null;
+  }
+
+  function allocateTypes(count, types, typeCounts = null) {
     const allowed = TYPE_ORDER.filter((type) => types.includes(type));
-    const quotas = { single: 0, multi: 0, judge: 0, fill: 0 };
+    const quotas = { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 };
     if (!allowed.length) return quotas;
+    const fixed = normalizeTypeCounts(typeCounts, allowed);
+    if (fixed) return fixed;
     const base = Math.floor(count / allowed.length);
     let remainder = count % allowed.length;
     for (const type of allowed) {
@@ -67,6 +81,18 @@
       if (remainder > 0) remainder -= 1;
     }
     return quotas;
+  }
+
+  function splitScore(total, count) {
+    const safeCount = Math.max(1, count);
+    const safeTotal = Math.max(safeCount, Math.round(Number(total) || 0));
+    const base = Math.floor(safeTotal / safeCount);
+    let remainder = safeTotal % safeCount;
+    return Array.from({ length: safeCount }, () => {
+      const value = base + (remainder > 0 ? 1 : 0);
+      if (remainder > 0) remainder -= 1;
+      return value;
+    });
   }
 
   function shuffle(list) {
@@ -461,14 +487,29 @@
 
   function generateFromLocalMaterial(input) {
     const material = String(input.material || '').trim();
-    const requestedCount = Math.max(1, Math.min(MAX_QUESTION_COUNT, Number(input.count) || 10));
-    const types = TYPE_ORDER.filter((type) => (input.types || TYPE_ORDER).includes(type));
+    const requestedTypes = TYPE_ORDER.filter((type) => (input.types || TYPE_ORDER).includes(type));
+    const fixedQuotas = normalizeTypeCounts(input.typeCounts, TYPE_ORDER);
+    const types = fixedQuotas
+      ? TYPE_ORDER.filter((type) => fixedQuotas[type] > 0)
+      : requestedTypes;
     if (!types.length) {
       const error = new Error('请至少选择一种题型。');
       error.code = 'LOCAL_NO_TYPES';
       error.userMessage = error.message;
       throw error;
     }
+    const fixedTotal = fixedQuotas
+      ? types.reduce((sum, type) => sum + fixedQuotas[type], 0)
+      : 0;
+    if (fixedQuotas && fixedTotal > MAX_QUESTION_COUNT) {
+      const error = new Error(`各题型数量合计不能超过 ${MAX_QUESTION_COUNT} 题。`);
+      error.code = 'LOCAL_COUNT_LIMIT';
+      error.userMessage = `各题型数量合计最多 ${MAX_QUESTION_COUNT} 题，请调低数量后再试。`;
+      throw error;
+    }
+    const requestedCount = fixedQuotas
+      ? Math.max(1, fixedTotal)
+      : Math.max(1, Math.min(MAX_QUESTION_COUNT, Number(input.count) || 10));
 
     const sentences = extractSentences(material);
     if (sentences.length < 2) {
@@ -497,7 +538,8 @@
       .filter((fact) => fact.terms.length > 0 || factIsJudgeWorthy(fact.sentence));
 
     const shuffledFacts = shuffle(facts);
-    const quotas = allocateTypes(requestedCount, types);
+    const quotas = allocateTypes(requestedCount, types, fixedQuotas);
+    const exactQuotas = Boolean(fixedQuotas);
     const allowedTypes = TYPE_ORDER.filter((type) => types.includes(type));
     const poolLimit = requestedCount + 4;
 
@@ -511,8 +553,8 @@
       );
     }
 
-    const pools = { single: [], multi: [], judge: [], fill: [] };
-    const labels = { single: 'single', multi: 'multi', judge: 'judge', fill: 'fill' };
+    const pools = { single: [], multi: [], judge: [], fill: [], essay: [] };
+    const labels = { single: 'single', multi: 'multi', judge: 'judge', fill: 'fill', essay: 'essay' };
 
     // 每种题型、每句话最多取两个候选。先遍历完全部句子，再打乱候选顺序，
     // 否则题量较少时会被前几句话“吃满”，后面的资料永远轮不到。
@@ -535,6 +577,33 @@
         }
       }
       pools.fill = shuffle(pools.fill);
+    }
+
+    if (types.includes('essay')) {
+      const orderedFacts = factsForType('essay');
+      for (const fact of orderedFacts) {
+        const terms = [...new Set(fact.terms.map((item) => item.term).filter(Boolean))].slice(0, 4);
+        if (!terms.length) continue;
+        const topic = terms[0];
+        const points = splitScore(10, terms.length);
+        const keywords = terms.map((term, index) => ({
+          text: term,
+          alternatives: [],
+          points: points[index],
+        }));
+        pools.essay.push({
+          type: 'essay',
+          stem: `根据资料，简述「${topic}」的相关要点。`,
+          answer: fact.sentence,
+          keywords,
+          maxScore: points.reduce((sum, value) => sum + value, 0),
+          explanation: `参考原文：${fact.sentence}`,
+          _sentence: fact.sentence,
+          _concept: `${fact.index}|essay|${topic}`,
+        });
+        if (pools.essay.length >= poolLimit + 2) break;
+      }
+      pools.essay = shuffle(pools.essay);
     }
 
     if (types.includes('single')) {
@@ -677,16 +746,19 @@
       }
     }
 
-    // 某种题型数量不足时，用其他题型的候选补齐
-    let progressed = true;
-    while (chosen.length < requestedCount && progressed) {
-      progressed = false;
-      for (const type of allowedTypes) {
-        if (chosen.length >= requestedCount) break;
-        const candidate = pools[type].find((item) => canTake(item));
-        if (candidate) {
-          take(candidate);
-          progressed = true;
+    // 指定了每种题型的数量时，不拿其他题型来凑数；只按原题数生成。
+    if (!exactQuotas) {
+      // 某种题型数量不足时，用其他题型的候选补齐
+      let progressed = true;
+      while (chosen.length < requestedCount && progressed) {
+        progressed = false;
+        for (const type of allowedTypes) {
+          if (chosen.length >= requestedCount) break;
+          const candidate = pools[type].find((item) => canTake(item));
+          if (candidate) {
+            take(candidate);
+            progressed = true;
+          }
         }
       }
     }
@@ -707,6 +779,10 @@
         explanation: candidate.explanation,
       };
       if (candidate.options) question.options = candidate.options;
+      if (candidate.keywords) {
+        question.keywords = candidate.keywords;
+        question.maxScore = candidate.maxScore;
+      }
       return question;
     });
 
@@ -722,6 +798,7 @@
       description: `从你提供的资料中提取关键句生成，共 ${questions.length} 道题。本地规则出题，建议对照原文核对。`,
       questions,
       requested: requestedCount,
+      typeCounts: quotas,
       warning,
     };
   }
@@ -763,6 +840,7 @@
 
   globalThis.TilianGenerator = {
     allocateTypes,
+    normalizeTypeCounts,
     extractSentences,
     extractKeywords,
     generateFromLocalMaterial,

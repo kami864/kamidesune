@@ -480,6 +480,171 @@ const multiFiltered = AI.normalizeAiQuestions(
 );
 check(multiFiltered.length === 1 && multiFiltered[0].type === 'multi', '多选题按允许题型筛选');
 
+console.log('8. 大题与按题型题量');
+const fiveTypeMessages = AI.buildQuestionMessages({
+  prompt: 'TCP 三次握手',
+  title: '大题测试',
+  count: 99,
+  types: ['single', 'multi', 'judge', 'fill', 'essay'],
+  typeCounts: { single: 4, multi: 2, judge: 2, fill: 1, essay: 2 },
+  difficulty: 'medium',
+});
+const fiveTypeText = fiveTypeMessages.map((message) => message.content).join('\n');
+check(
+  fiveTypeText.includes('共 11 题：单选题 4 道、多选题 2 道、判断题 2 道、填空题 1 道、大题 2 道'),
+  '提示词严格采用各题型指定数量',
+);
+check(fiveTypeText.includes('"type":"essay"') && fiveTypeText.includes('"keywords"'), '提示词包含大题与评分关键词 JSON 示例');
+check(fiveTypeText.includes('3 到 5 个关键词或关键步骤') && fiveTypeText.includes('合计 10 分'), '提示词明确大题的评分点与分值要求');
+const exactQuota = AI.allocateTypes(99, ['single', 'essay', 'fill'], { single: 2, essay: 3, fill: 4 });
+check(exactQuota.single === 2 && exactQuota.essay === 3 && exactQuota.fill === 4 && exactQuota.judge === 0, 'AI 题型配额采用指定数量并忽略未选题型');
+
+const essayRaw = {
+  type: 'essay',
+  stem: '简述 TCP 三次握手的过程。',
+  answer: '客户端发送 SYN，服务器回复 SYN-ACK，客户端发送 ACK。',
+  keywords: [
+    { text: '客户端发送 SYN', alternatives: ['客户端发起同步'], points: 4 },
+    { text: '服务器回复 SYN-ACK', alternatives: [], points: 3 },
+    { text: '客户端发送 ACK', alternatives: ['最终确认'], points: 3 },
+  ],
+  maxScore: 10,
+  explanation: '按三个关键步骤给分。',
+};
+const normalizedEssay = AI.normalizeQuestion(essayRaw, ['essay']);
+check(normalizedEssay?.type === 'essay' && normalizedEssay.answer.includes('SYN-ACK'), '大题归一化并保留完整参考答案');
+check(normalizedEssay?.keywords.length === 3 && normalizedEssay.keywords[0].alternatives[0] === '客户端发起同步', '大题保留关键词与同义表述');
+check(normalizedEssay?.keywords.map((item) => item.points).join(',') === '4,3,3' && normalizedEssay.maxScore === 10, '大题保留各评分点分值');
+const essayByString = AI.normalizeQuestion(
+  {
+    type: '简答题',
+    stem: '说明可靠传输的实现方式。',
+    answer: '确认重传、流量控制、拥塞控制。',
+    keywords: '确认重传（4分）；流量控制（3分）；拥塞控制（3分）',
+  },
+  ['essay'],
+);
+check(essayByString?.type === 'essay' && essayByString.keywords.length === 3, '大题兼容简答题类型名与字符串评分点');
+check(essayByString?.maxScore === 10 && essayByString.keywords[0].text.includes('确认重传'), '字符串评分点去除分值说明');
+const essayNoPoints = AI.normalizeQuestion(
+  { type: 'essay', stem: '说明三次握手。', answer: '三次握手建立连接。', keywords: ['三次握手', '建立连接'], maxScore: 10 },
+  ['essay'],
+);
+check(essayNoPoints?.keywords.map((item) => item.points).join(',') === '5,5' && essayNoPoints.maxScore === 10, '未写分值的评分点按满分均分');
+const essayFromAnswer = AI.normalizeQuestion(
+  {
+    type: 'essay',
+    stem: '简述 TCP 四次挥手。',
+    answer: '客户端发送 FIN，服务器回复 ACK，服务器发送 FIN，客户端回复 ACK。',
+  },
+  ['essay'],
+);
+check(essayFromAnswer?.type === 'essay' && essayFromAnswer.keywords.length >= 2, '没有单独关键词时从参考答案提取评分点');
+const essayInferred = AI.normalizeQuestion(
+  {
+    stem: '简述 TCP 三次握手。',
+    answer: 'SYN、SYN-ACK、ACK。',
+    keywords: [{ text: 'SYN', points: 4 }, { text: 'SYN-ACK', points: 3 }, { text: 'ACK', points: 3 }],
+  },
+  ['essay'],
+);
+check(essayInferred?.type === 'essay', '未写题型时可根据关键词字段推断为大题');
+check(AI.normalizeQuestion({ type: 'essay', stem: '没有答案的大题' }, ['essay']) === null, '既没有参考答案也没有评分点时不保留大题');
+check(AI.normalizeQuestion(essayRaw, ['single']) === null, '未要求大题时过滤掉大题');
+
+const essayBatchPrompts = [];
+fetchHandler = async (url, options) => {
+  const payload = JSON.parse(options.body);
+  const text = payload.messages.map((message) => message.content).join('\n');
+  essayBatchPrompts.push(text);
+  const spec = [
+    ['单选题', 'single'],
+    ['多选题', 'multi'],
+    ['判断题', 'judge'],
+    ['填空题', 'fill'],
+    ['大题', 'essay'],
+  ];
+  const questions = [];
+  const batchNo = essayBatchPrompts.length;
+  for (const [label, type] of spec) {
+    const match = text.match(new RegExp(`${label} (\\d+) 道`));
+    const count = Number(match?.[1]) || 0;
+    for (let index = 0; index < count; index += 1) {
+      const stem = `大题分批测试 ${batchNo}-${type}-${index + 1}`;
+      if (type === 'single') {
+        questions.push({ type, stem, options: ['甲', '乙', '丙', '丁'], answer: 0, explanation: '测试解析' });
+      } else if (type === 'multi') {
+        questions.push({ type, stem, options: ['甲', '乙', '丙', '丁'], answer: [0, 1], explanation: '测试解析' });
+      } else if (type === 'judge') {
+        questions.push({ type, stem, answer: true, explanation: '测试解析' });
+      } else if (type === 'fill') {
+        questions.push({ type, stem: `${stem} ____`, answer: ['测试'], explanation: '测试解析' });
+      } else {
+        questions.push({
+          type,
+          stem,
+          answer: '测试参考答案。',
+          keywords: [{ text: '测试关键词一', points: 5 }, { text: '测试关键词二', points: 5 }],
+          maxScore: 10,
+          explanation: '按关键词给分。',
+        });
+      }
+    }
+  }
+  return {
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        choices: [
+          {
+            message: { content: JSON.stringify({ title: '大题分批测试', subject: '测试课程', questions }) },
+            finish_reason: 'stop',
+          },
+        ],
+      }),
+  };
+};
+const essayBatchResult = await AI.generateQuestionsWithAI({
+  prompt: '测试课程',
+  title: '大题分批测试',
+  count: 50,
+  types: ['single', 'multi', 'judge', 'fill', 'essay'],
+  typeCounts: { essay: 9, single: 1 },
+  difficulty: 'medium',
+  config: analysisConfig,
+  proxy: false,
+});
+check(essayBatchPrompts.length === 2, '包含大题的较多题量会自动分批');
+check(essayBatchPrompts.every((text) => /共 (?:[1-8]) 题/.test(text)), '每批不超过大题批次上限 8 题');
+check(essayBatchPrompts.some((text) => text.includes('单选题 1 道') && text.includes('大题 7 道')) && essayBatchPrompts.some((text) => text.includes('大题 2 道')), '分批时按题型保留各自配额');
+check(essayBatchResult.questions.length === 10 && essayBatchResult.requested === 10, '分批后题目总数按指定题型数量合计');
+const essayBatchCounts = essayBatchResult.questions.reduce(
+  (counts, question) => {
+    counts[question.type] = (counts[question.type] || 0) + 1;
+    return counts;
+  },
+  { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 },
+);
+check(essayBatchCounts.essay === 9 && essayBatchCounts.single === 1, '分批后每种题型数量与指定值一致');
+check(essayBatchResult.typeCounts.essay === 9 && essayBatchResult.typeCounts.single === 1, 'AI 结果返回题型配额');
+let essayLimitError = '';
+try {
+  await AI.generateQuestionsWithAI({
+    prompt: '测试课程',
+    title: '超限测试',
+    count: 1,
+    types: ['essay'],
+    typeCounts: { essay: 101 },
+    difficulty: 'medium',
+    config: analysisConfig,
+    proxy: false,
+  });
+} catch (error) {
+  essayLimitError = error.code || error.message;
+}
+check(essayLimitError === 'AI_COUNT_LIMIT', '各题型数量合计超过 100 题时拒绝生成');
+
 console.log('');
 if (failures) {
   console.error(`共 ${failures} 项失败。`);

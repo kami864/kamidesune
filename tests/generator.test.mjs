@@ -53,6 +53,15 @@ function validateQuestion(question, allowedTypes) {
     }
     if (!question.stem.includes('多选')) return '多选题题干缺少标识';
   }
+  if (question.type === 'essay') {
+    if (typeof question.answer !== 'string' || !question.answer.trim()) return '大题缺少参考答案';
+    if (!Array.isArray(question.keywords) || !question.keywords.length) return '大题缺少评分关键词';
+    if (question.keywords.some((item) => !item.text || !Number.isInteger(item.points) || item.points <= 0)) {
+      return '大题评分点格式异常';
+    }
+    const total = question.keywords.reduce((sum, item) => sum + item.points, 0);
+    if (question.maxScore !== total) return '大题满分与评分点合计不一致';
+  }
   return '';
 }
 
@@ -227,6 +236,59 @@ const mixedMulti = generator.generateFromLocalMaterial({
 });
 check(mixedMulti.questions.some((question) => question.type === 'multi'), '混合出题时包含多选题');
 check(mixedMulti.questions.every((question) => !validateQuestion(question, ['single', 'multi', 'judge', 'fill'])), '混合出题全部通过校验');
+
+console.log('9. 大题与按题型题量');
+const essayOnly = generator.generateFromLocalMaterial({
+  material: sample,
+  typeCounts: { essay: 2 },
+});
+check(essayOnly.requested === 2, '仅大题时按指定题量请求');
+check(essayOnly.questions.length === 2 && essayOnly.questions.every((question) => question.type === 'essay'), '仅大题可以生成指定数量');
+check(essayOnly.questions.every((question) => !validateQuestion(question, ['essay'])), '大题包含参考答案、关键词与满分');
+check(essayOnly.typeCounts.essay === 2, '返回实际题型配额');
+
+const exactResult = generator.generateFromLocalMaterial({
+  material: sample,
+  count: 10,
+  types: ['single', 'multi', 'judge', 'fill'],
+  typeCounts: { single: 1, multi: 1, judge: 1, fill: 1, essay: 1 },
+});
+const exactCounts = exactResult.questions.reduce(
+  (counts, question) => {
+    counts[question.type] = (counts[question.type] || 0) + 1;
+    return counts;
+  },
+  { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 },
+);
+check(exactResult.requested === 5, '按题型题量时总题数取各题型之和');
+check(exactResult.questions.length === 5, '按题型题量可以生成混合题目');
+check(
+  exactCounts.single === 1 && exactCounts.multi === 1 && exactCounts.judge === 1 && exactCounts.fill === 1 && exactCounts.essay === 1,
+  '五种题型数量与指定值一致',
+);
+check(exactResult.questions.every((question) => !validateQuestion(question, ['single', 'multi', 'judge', 'fill', 'essay'])), '按题型题量生成的题目全部通过校验');
+const fixedQuotas = generator.allocateTypes(10, ['single', 'essay'], { single: 2, essay: 3, judge: 9 });
+check(fixedQuotas.single === 2 && fixedQuotas.essay === 3 && fixedQuotas.judge === 0, '题型配额只采用允许的题型');
+let essayTooFew = '';
+try {
+  generator.generateFromLocalMaterial({
+    material: '今天天气很好。我们一起去公园散步。公园里的花开得很漂亮。',
+    typeCounts: { essay: 1 },
+  });
+} catch (error) {
+  essayTooFew = error.userMessage || error.message;
+}
+check(Boolean(essayTooFew), '本地大题同样在资料不足时给出提示');
+let localLimitError = '';
+try {
+  generator.generateFromLocalMaterial({
+    material: sample,
+    typeCounts: { single: 60, essay: 60 },
+  });
+} catch (error) {
+  localLimitError = error.code || error.message;
+}
+check(localLimitError === 'LOCAL_COUNT_LIMIT', '本地出题的各题型数量合计超过 100 题时拒绝生成');
 
 console.log('');
 if (failures) {

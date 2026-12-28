@@ -8,13 +8,14 @@
   const { generateFromLocalMaterial, shuffle: shuffleList } = globalThis.TilianGenerator;
   const AI = globalThis.TilianAI;
   const Extractor = globalThis.TilianExtractor;
+  const QuestionParser = globalThis.TilianQuestionParser;
 
-  const APP_VERSION = '1.7.0';
+  const APP_VERSION = '1.8.0';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
   const ANNOUNCEMENT_SEEN_KEY = 'tilian.announcement.seen.v1';
-  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill'];
+  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill', 'essay'];
   const MODE_LABELS = { practice: '练习模式', exam: '考试模式' };
   const NAV_TITLES = {
     home: '学习台',
@@ -33,6 +34,7 @@
     multi: { label: '多选题', short: '多选', mark: '多', desc: '选出所有正确选项', barClass: 'multi' },
     judge: { label: '判断题', short: '判断', mark: '判', desc: '判断说法对或错', barClass: 'judge' },
     fill: { label: '填空题', short: '填空', mark: '填', desc: '自己填写关键词', barClass: 'fill' },
+    essay: { label: '大题', short: '大题', mark: '大', desc: '按关键词或关键步骤给分', barClass: 'essay' },
   };
 
   const KIND_META = {
@@ -109,7 +111,8 @@
     },
   };
 
-  const AI_COUNT_OPTIONS = [5, 10, 15, 20, 50, 100];
+  const MAX_GENERATE_QUESTIONS = 100;
+  const MAX_IMPORT_QUESTIONS = QuestionParser?.MAX_QUESTIONS || 500;
   const AI_TOPIC_EXAMPLES = [
     'C 语言指针与数组',
     'TCP 三次握手与四次挥手',
@@ -118,6 +121,20 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.8.0',
+      date: '2026-12-29',
+      title: '题库原题导入、大题评分与按题型出题',
+      summary: '上传题单可以直接原题建库；新增大题按关键词 / 关键步骤给分；出题时可以分别指定各题型数量。',
+      items: [
+        '上传文件后自动识别是否为题库 / 题单：识别成功时默认「原题导入」，保留原题干、选项、答案、解析和大题评分点。',
+        '题单会按识别出的各题型数量自动填好导入数量，也可以自行修改；原题导入按原顺序选取，不调用 AI，不改写题目。',
+        '新增「大题」题型：作答后按关键词或关键步骤自动给分，支持同义表述、部分得分和得分点明细；AI 出题、本地出题、文件出题、课程知识地图和继续加题都支持。',
+        '出题时改为分别填写单选题、多选题、判断题、填空题、大题的数量；AI 分批生成时会保持各题型的数量分配。',
+        '练习记录、错题本、结果页、题型统计和大题得分点展示均已适配新题型；大题未拿满分时仍会进入错题本。',
+        '手机同步页面与启动脚本补充说明：在另一台电脑上准备完整本地版、安装 Node.js、打开 启动题炼.bat（或运行 node server.mjs）以及双击 .bat 只打开记事本时的处理方法。',
+      ],
+    },
     {
       version: '1.7.0',
       date: '2026-12-29',
@@ -276,6 +293,48 @@
       .replace(/[，。,.!?！？；;：:'"“”‘’（）()【】\[\]《》<>]/g, '');
   }
 
+  function normalizeEssayText(value) {
+    return String(value ?? '')
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[\p{P}\p{S}\s]+/gu, '');
+  }
+
+  function essayKeywordsOf(question) {
+    if (!Array.isArray(question?.keywords)) return [];
+    return question.keywords
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const text = String(item.text ?? '').trim();
+        if (!text) return null;
+        const alternatives = Array.isArray(item.alternatives)
+          ? item.alternatives.map((value) => String(value ?? '').trim()).filter(Boolean)
+          : [];
+        const points = Math.max(0, Number(item.points) || 0);
+        return { text, alternatives, points };
+      })
+      .filter(Boolean);
+  }
+
+  function scoreEssayAnswer(question, given) {
+    const keywords = essayKeywordsOf(question);
+    const givenText = normalizeEssayText(given);
+    const items = keywords.map((item) => {
+      const accepted = [item.text, ...item.alternatives].map(normalizeEssayText).filter(Boolean);
+      const matched = Boolean(givenText) && accepted.some((keyword) => givenText.includes(keyword));
+      return { ...item, matched };
+    });
+    const earned = items.reduce((sum, item) => (item.matched ? sum + item.points : sum), 0);
+    const keywordTotal = items.reduce((sum, item) => sum + item.points, 0);
+    const maxScore = keywordTotal > 0 ? keywordTotal : Math.max(0, Number(question?.maxScore) || 0);
+    return {
+      earned,
+      maxScore,
+      items,
+      matchedCount: items.filter((item) => item.matched).length,
+    };
+  }
+
   function isAnswerProvided(value) {
     if (value === null || value === undefined) return false;
     if (typeof value === 'string') return value.trim().length > 0;
@@ -285,7 +344,9 @@
 
   function normalizeGivenAnswer(question, raw) {
     if (raw === null || raw === undefined) return null;
-    if (question.type === 'fill') return typeof raw === 'string' ? raw.trim() || null : null;
+    if (question.type === 'fill' || question.type === 'essay') {
+      return typeof raw === 'string' ? raw.trim() || null : null;
+    }
     if (question.type === 'judge') return typeof raw === 'boolean' ? raw : null;
     if (question.type === 'single') {
       const options = Array.isArray(question.options) ? question.options : [];
@@ -330,7 +391,25 @@
       }
       return false;
     }
+    if (question.type === 'essay') {
+      const score = scoreEssayAnswer(question, given);
+      return score.maxScore > 0 && score.earned >= score.maxScore;
+    }
     return false;
+  }
+
+  function gradeAnswerRecord(question, given) {
+    const provided = isAnswerProvided(given);
+    if (question.type === 'essay') {
+      const score = scoreEssayAnswer(question, given);
+      return {
+        given,
+        isCorrect: provided && score.maxScore > 0 && score.earned >= score.maxScore,
+        earned: score.earned,
+        maxScore: score.maxScore,
+      };
+    }
+    return { given, isCorrect: provided && isGivenCorrect(question, given) };
   }
 
   function getDisplayOptions(question) {
@@ -350,6 +429,13 @@
   }
 
   function correctAnswerDisplay(question) {
+    if (question.type === 'essay') {
+      const answer = String(question.answer ?? '').trim();
+      if (answer) return answer;
+      return essayKeywordsOf(question)
+        .map((item) => item.text)
+        .join('；');
+    }
     if (question.type === 'fill') {
       const answers = Array.isArray(question.answer) ? question.answer : [question.answer];
       return answers.filter(Boolean).join(' / ') || '—';
@@ -370,7 +456,7 @@
 
   function givenAnswerDisplay(question, given) {
     if (!isAnswerProvided(given)) return '未作答';
-    if (question.type === 'fill') return String(given).trim();
+    if (question.type === 'fill' || question.type === 'essay') return String(given).trim();
     const options = getDisplayOptions(question);
     if (question.type === 'multi') {
       const indexes = Array.isArray(given)
@@ -589,6 +675,20 @@
     if (type.includes('单选') || type === 'single') return 'single';
     if (type.includes('判断') || type === 'judge') return 'judge';
     if (type.includes('填空') || type === 'fill') return 'fill';
+    if (
+      type.includes('大题') ||
+      type.includes('主观') ||
+      type.includes('简答') ||
+      type.includes('论述') ||
+      type.includes('问答') ||
+      type.includes('作文') ||
+      type.includes('材料题') ||
+      type.includes('分析题') ||
+      type.includes('计算题') ||
+      type === 'essay'
+    ) {
+      return 'essay';
+    }
     return '';
   }
 
@@ -650,6 +750,18 @@
         type = Array.isArray(inferredAnswer) && inferredAnswer.length > 1 ? 'multi' : 'single';
       }
       else if (typeof raw.answer === 'boolean') type = 'judge';
+      else if (
+        raw.keywords ||
+        raw.keyPoints ||
+        raw.key_points ||
+        raw.keySteps ||
+        raw.key_steps ||
+        raw.rubric ||
+        raw.scoringPoints ||
+        raw.referenceAnswer
+      ) {
+        type = 'essay';
+      }
       else type = 'fill';
     }
     const stem = typeof raw.stem === 'string' ? raw.stem.trim() : '';
@@ -687,6 +799,19 @@
       const answer = parseBooleanAnswer(raw.answer);
       if (answer === null) return null;
       return { id, type, stem, answer, explanation };
+    }
+    if (type === 'essay') {
+      const normalized = AI.normalizeQuestion({ ...raw, type: 'essay' }, ['essay']);
+      if (!normalized) return null;
+      return {
+        id,
+        type: 'essay',
+        stem: normalized.stem || stem,
+        answer: normalized.answer,
+        keywords: normalized.keywords,
+        maxScore: normalized.maxScore,
+        explanation,
+      };
     }
     const rawAnswers = Array.isArray(raw.answer) ? raw.answer : raw.answer === undefined || raw.answer === null ? [] : [raw.answer];
     const answers = [...new Set(rawAnswers.map((item) => String(item ?? '').trim()).filter(Boolean))].slice(0, 8);
@@ -780,11 +905,17 @@
       used.add(item.questionId);
 
       const given = normalizeGivenAnswer(question, item.given ?? null);
-      answers.push({
+      const record = gradeAnswerRecord(question, given);
+      const answer = {
         questionId: question.id,
         given,
-        isCorrect: isGivenCorrect(question, given),
-      });
+        isCorrect: record.isCorrect,
+      };
+      if (question.type === 'essay') {
+        answer.earned = record.earned;
+        answer.maxScore = record.maxScore;
+      }
+      answers.push(answer);
     }
     if (!answers.length) return null;
 
@@ -1214,6 +1345,7 @@
       multi: { total: 0, correct: 0 },
       judge: { total: 0, correct: 0 },
       fill: { total: 0, correct: 0 },
+      essay: { total: 0, correct: 0 },
     };
     const bankMap = new Map(state.banks.map((bank) => [bank.id, bank]));
     for (const attempt of state.attempts) {
@@ -1464,7 +1596,7 @@
   }
 
   function getQuestionCounts(bank) {
-    const counts = { single: 0, multi: 0, judge: 0, fill: 0 };
+    const counts = { single: 0, multi: 0, judge: 0, fill: 0, essay: 0 };
     for (const question of bank.questions) counts[question.type] += 1;
     return counts;
   }
@@ -1930,22 +2062,57 @@
   }
 
   function answerLineHtml(question, given, showGiven) {
+    const correctLabel = question.type === 'essay' ? '参考答案' : '正确答案';
     if (showGiven) {
       const right = isGivenCorrect(question, given);
+      const essayScore = question.type === 'essay' ? scoreEssayAnswer(question, given) : null;
       return `
         <div class="answer-line">
-          <span>正确答案</span>
+          <span>${correctLabel}</span>
           <strong>${esc(correctAnswerDisplay(question))}</strong>
           <span>·</span>
           <span>你的答案</span>
           <span class="${right ? '' : 'your-wrong'}">${esc(givenAnswerDisplay(question, given))}</span>
+          ${essayScore ? `<span>·</span><span>得分</span><strong>${essayScore.earned} / ${essayScore.maxScore}</strong>` : ''}
         </div>
       `;
     }
     return `
       <div class="answer-line">
-        <span>正确答案</span>
+        <span>${correctLabel}</span>
         <strong>${esc(correctAnswerDisplay(question))}</strong>
+      </div>
+    `;
+  }
+
+  function essayRubricHtml(question, given, showMatched) {
+    const keywords = essayKeywordsOf(question);
+    if (!keywords.length) return '';
+    const score = showMatched ? scoreEssayAnswer(question, given) : null;
+    const items = score ? score.items : keywords.map((item) => ({ ...item, matched: false }));
+    const maxScore = items.reduce((sum, item) => sum + item.points, 0);
+    return `
+      <div class="essay-rubric">
+        <div class="essay-rubric-head">
+          <span>评分要点</span>
+          ${score ? `<strong>得分 ${score.earned} / ${score.maxScore}</strong>` : `<span>满分 ${maxScore} 分</span>`}
+        </div>
+        <ul class="essay-rubric-list">
+          ${items
+            .map(
+              (item) => `
+                <li class="essay-rubric-item ${score ? (item.matched ? 'is-hit' : 'is-miss') : ''}">
+                  <span class="essay-rubric-mark">${score ? icon(item.matched ? 'circle-check' : 'circle-x') : icon('target')}</span>
+                  <span class="essay-rubric-text">
+                    <strong>${esc(item.text)}</strong>
+                    ${item.alternatives?.length ? `<small>也接受：${item.alternatives.map(esc).join(' / ')}</small>` : ''}
+                  </span>
+                  <span class="essay-rubric-points">${item.points} 分</span>
+                </li>
+              `,
+            )
+            .join('')}
+        </ul>
       </div>
     `;
   }
@@ -1974,6 +2141,7 @@
           <div class="q-divider"></div>
           ${optionsStaticHtml(question, given, showGiven)}
           ${answerLineHtml(question, given, showGiven)}
+          ${question.type === 'essay' ? essayRubricHtml(question, given, showGiven) : ''}
           ${explanationHtml(question.explanation)}
           ${bodyExtra}
         </div>
@@ -2835,24 +3003,30 @@
     kicker = 'AI 出题',
     title,
     descHtml = '',
-    countOptions = [5, 10, 15, 20, 30, 50],
     defaultCount = 10,
     difficulty = 'medium',
     typeOptions = TYPE_ORDER,
     defaultTypes = typeOptions,
+    defaultTypeCounts = null,
     confirmLabel = '开始生成',
     hint = '',
     onSubmit,
   }) {
-    const counts = countOptions.filter((n) => Number.isInteger(n) && n > 0);
-    const safeCount = counts.includes(defaultCount) ? defaultCount : counts[0] || 10;
     const allowedTypes = TYPE_ORDER.filter((type) => typeOptions.includes(type));
     const defaults = allowedTypes.filter((type) => defaultTypes.includes(type));
     if (!allowedTypes.length) return;
+    let initialCounts = zeroTypeCounts();
+    if (defaultTypeCounts && typeof defaultTypeCounts === 'object') {
+      for (const type of allowedTypes) {
+        initialCounts[type] = Math.max(0, Math.floor(Number(defaultTypeCounts[type]) || 0));
+      }
+    }
+    if (typeCountsTotal(initialCounts) <= 0) {
+      initialCounts = allocateTypeCountValues(defaultCount, defaults.length ? defaults : allowedTypes);
+    }
     const selection = {
-      count: safeCount,
       difficulty: ['easy', 'medium', 'hard'].includes(difficulty) ? difficulty : 'medium',
-      types: new Set(defaults.length ? defaults : allowedTypes),
+      counts: initialCounts,
     };
     openModal(`
       <div class="modal-backdrop" data-action="modal-backdrop">
@@ -2867,13 +3041,9 @@
           </div>
           <div class="modal-body">
             <div class="qgen-section">
-              <div class="field-label">题目数量</div>
-              <div class="segmented qgen-segmented" data-qgen-group="count" role="group" aria-label="题目数量">
-                ${counts
-                  .map(
-                    (n) => `<button class="segment ${n === safeCount ? 'is-active' : ''}" type="button" data-qgen-value="${n}" aria-pressed="${n === safeCount}">${n} 题</button>`,
-                  )
-                  .join('')}
+              <div class="field-label">各题型数量 <small>合计 <strong data-type-count-total>${typeCountsTotal(initialCounts)}</strong> 题；填 0 表示不生成该题型</small></div>
+              <div class="type-count-list type-count-list--modal">
+                ${renderTypeCountRows(initialCounts, allowedTypes)}
               </div>
             </div>
             <div class="qgen-section">
@@ -2882,16 +3052,6 @@
                 ${['easy', 'medium', 'hard']
                   .map(
                     (key) => `<button class="segment ${key === selection.difficulty ? 'is-active' : ''}" type="button" data-qgen-value="${key}" aria-pressed="${key === selection.difficulty}">${DIFFICULTY_META[key].label}</button>`,
-                  )
-                  .join('')}
-              </div>
-            </div>
-            <div class="qgen-section">
-              <div class="field-label">题型 <small>可多选，至少保留一种</small></div>
-              <div class="segmented qgen-segmented" data-qgen-group="types" role="group" aria-label="题型">
-                ${allowedTypes
-                  .map(
-                    (type) => `<button class="segment ${selection.types.has(type) ? 'is-active' : ''}" type="button" data-qgen-value="${type}" aria-pressed="${selection.types.has(type)}">${TYPE_META[type].label}</button>`,
                   )
                   .join('')}
               </div>
@@ -2907,52 +3067,52 @@
     `);
     const modal = $('#modalRoot .gen-modal');
     if (!modal) return;
-    const syncGroup = (groupName) => {
-      for (const button of $$(`[data-qgen-group="${groupName}"] [data-qgen-value]`, modal)) {
-        const active =
-          groupName === 'types'
-            ? selection.types.has(button.dataset.qgenValue)
-            : button.dataset.qgenValue === String(selection[groupName]);
+    const syncDifficulty = () => {
+      for (const button of $$('[data-qgen-group="difficulty"] [data-qgen-value]', modal)) {
+        const active = button.dataset.qgenValue === selection.difficulty;
         button.classList.toggle('is-active', active);
         button.setAttribute('aria-pressed', String(active));
       }
     };
+    const updateCounts = () => {
+      selection.counts = readTypeCounts(modal);
+      syncTypeCountTotal(modal);
+    };
+    modal.addEventListener('input', (event) => {
+      if (event.target instanceof Element && event.target.matches('[data-type-count]')) updateCounts();
+    });
+    modal.addEventListener('change', (event) => {
+      if (!(event.target instanceof Element) || !event.target.matches('[data-type-count]')) return;
+      event.target.value = String(Math.max(0, Math.min(MAX_IMPORT_QUESTIONS, Math.floor(Number(event.target.value) || 0))));
+      updateCounts();
+    });
     modal.addEventListener('click', (event) => {
       const button = event.target.closest?.('.segment[data-qgen-value]');
       if (!button || !modal.contains(button)) return;
       const group = button.closest('[data-qgen-group]')?.dataset.qgenGroup;
       const value = button.dataset.qgenValue || '';
-      if (group === 'types') {
-        if (selection.types.has(value)) {
-          if (selection.types.size <= 1) {
-            toast('至少保留一种题型。', 'info');
-            return;
-          }
-          selection.types.delete(value);
-        } else {
-          selection.types.add(value);
-        }
-        syncGroup('types');
-      } else if (group === 'count') {
-        const next = Number(value);
-        if (!counts.includes(next)) return;
-        selection.count = next;
-        syncGroup('count');
-      } else if (group === 'difficulty') {
+      if (group === 'difficulty') {
         if (!['easy', 'medium', 'hard'].includes(value)) return;
         selection.difficulty = value;
-        syncGroup('difficulty');
+        syncDifficulty();
       }
     });
     $('#qgenConfirm')?.addEventListener('click', () => {
-      if (!selection.types.size) {
-        toast('至少保留一种题型。', 'info');
+      updateCounts();
+      const total = typeCountsTotal(selection.counts);
+      if (total < 1) {
+        toast('至少给一种题型填写大于 0 的数量。', 'info');
+        return;
+      }
+      if (total > MAX_GENERATE_QUESTIONS) {
+        toast(`AI 出题最多 ${MAX_GENERATE_QUESTIONS} 题，请调低各题型数量。`, 'info');
         return;
       }
       const payload = {
-        count: selection.count,
+        count: total,
         difficulty: selection.difficulty,
-        types: TYPE_ORDER.filter((type) => selection.types.has(type)),
+        types: TYPE_ORDER.filter((type) => selection.counts[type] > 0),
+        typeCounts: selection.counts,
       };
       closeModal();
       onSubmit?.(payload);
@@ -2968,27 +3128,41 @@
     openQuestionGenModal({
       kicker: '继续加题',
       title: '给这个题库再加一些题',
-      descHtml: `<p>为「<strong>${esc(bank.title)}</strong>」补充新题。当前已有 <strong>${bank.questions.length}</strong> 道题，学科为「${esc(bank.subject || '未分类')}」。</p><p>题型默认保留当前题库的题型；AI 会参考已有题目，避免重复出题。</p>`,
+      descHtml: `<p>为「<strong>${esc(bank.title)}</strong>」补充新题。当前已有 <strong>${bank.questions.length}</strong> 道题，学科为「${esc(bank.subject || '未分类')}」。</p><p>默认保留当前题库已有题型；其他题型可以填 0 或自行填写数量。AI 会参考已有题目，避免重复出题。</p>`,
       defaultCount: 10,
       difficulty: 'medium',
-      typeOptions: presentTypes,
+      typeOptions: TYPE_ORDER,
       defaultTypes: presentTypes,
+      defaultTypeCounts: allocateTypeCountValues(10, presentTypes),
       confirmLabel: '继续加题',
       hint: '新题会追加到当前题库，不会覆盖已有题目、答题记录或错题记录；生成期间可以取消。',
       onSubmit: (options) => addQuestionsToBank(bankId, options),
     });
   }
 
-  async function addQuestionsToBank(bankId, { count, difficulty, types }) {
+  async function addQuestionsToBank(bankId, { count, difficulty, types, typeCounts }) {
     const bank = findBank(bankId);
     if (!bank) return;
     if (ui.generating) {
       toast('正在生成题目，请稍候。', 'info');
       return;
     }
-    const safeCount = Math.max(1, Math.min(50, Number(count) || 10));
-    const safeTypes = TYPE_ORDER.filter((type) => Array.isArray(types) && types.includes(type));
+    const sourceTypes = TYPE_ORDER.filter((type) => !Array.isArray(types) || types.includes(type));
+    const safeTypeCounts = typeCounts && typeof typeCounts === 'object'
+      ? Object.fromEntries(
+          TYPE_ORDER.map((type) => [
+            type,
+            sourceTypes.includes(type) ? Math.max(0, Math.floor(Number(typeCounts[type]) || 0)) : 0,
+          ]),
+        )
+      : allocateTypeCountValues(Math.max(1, Math.min(MAX_GENERATE_QUESTIONS, Number(count) || 10)), sourceTypes);
+    const safeTypes = TYPE_ORDER.filter((type) => safeTypeCounts[type] > 0);
+    const safeCount = typeCountsTotal(safeTypeCounts);
     if (!safeTypes.length) return;
+    if (safeCount > MAX_GENERATE_QUESTIONS) {
+      toast(`AI 出题最多 ${MAX_GENERATE_QUESTIONS} 题，请调低各题型数量。`, 'info');
+      return;
+    }
     const existingStems = bank.questions.map((question) => question.stem);
     const seen = new Set(existingStems.map((stem) => normalizeForCompare(stem)));
     const promptParts = [
@@ -3011,6 +3185,7 @@
         title: bank.title,
         count: safeCount,
         types: safeTypes,
+        typeCounts: safeTypeCounts,
         difficulty,
         existingQuestions: existingStems,
         config: analysisConfig(),
@@ -3078,7 +3253,7 @@
     });
   }
 
-  async function generateBankFromPoint(mapId, pointIndex, { count, difficulty, types }) {
+  async function generateBankFromPoint(mapId, pointIndex, { count, difficulty, types, typeCounts }) {
     const map = getCourseMap(mapId);
     const point = map?.knowledgePoints?.[Number(pointIndex)];
     if (!map || !point) return;
@@ -3086,9 +3261,22 @@
       toast('正在生成题目，请稍候。', 'info');
       return;
     }
-    const safeCount = Math.max(1, Math.min(50, Number(count) || 10));
-    const safeTypes = TYPE_ORDER.filter((type) => Array.isArray(types) && types.includes(type));
+    const sourceTypes = TYPE_ORDER.filter((type) => !Array.isArray(types) || types.includes(type));
+    const safeTypeCounts = typeCounts && typeof typeCounts === 'object'
+      ? Object.fromEntries(
+          TYPE_ORDER.map((type) => [
+            type,
+            sourceTypes.includes(type) ? Math.max(0, Math.floor(Number(typeCounts[type]) || 0)) : 0,
+          ]),
+        )
+      : allocateTypeCountValues(Math.max(1, Math.min(MAX_GENERATE_QUESTIONS, Number(count) || 10)), sourceTypes);
+    const safeTypes = TYPE_ORDER.filter((type) => safeTypeCounts[type] > 0);
+    const safeCount = typeCountsTotal(safeTypeCounts);
     if (!safeTypes.length) return;
+    if (safeCount > MAX_GENERATE_QUESTIONS) {
+      toast(`AI 出题最多 ${MAX_GENERATE_QUESTIONS} 题，请调低各题型数量。`, 'info');
+      return;
+    }
     const prompt = [
       `课程：${map.course}`,
       `知识点：${point.name}`,
@@ -3110,6 +3298,7 @@
         title: `${map.course} · ${point.name}`,
         count: safeCount,
         types: safeTypes,
+        typeCounts: safeTypeCounts,
         difficulty,
         config: analysisConfig(),
         proxy: runtime.proxy,
@@ -3422,17 +3611,31 @@
       title: '手机和电脑，扫一下就连上。',
       desc: '电脑运行题炼本地版，手机连接同一个 Wi-Fi，扫码即可互传题库、答题记录和课程地图。数据只在当前局域网内传输，不经过云端。',
     });
-    if (!runtime.proxy) {
-      return `${head}
-        <section class="ai-panel sync-unavailable">
-          <div class="ai-empty-state">
-            <span class="ai-empty-icon">${icon('phone')}</span>
-            <div>
-              <strong>手机同步需要在电脑上运行题炼本地版</strong>
-              <p>请在这台电脑上双击「启动题炼.bat」，打开 http://127.0.0.1:8787 ，然后进入「手机同步」开启。在线静态版不能直接监听局域网。</p>
-              <p>同步只会在你点击开启后临时启用；关闭同步或退出题炼后停止，不经过云端，也不会上传 API Key 与 AI 设置。</p>
+      if (!runtime.proxy) {
+        return `${head}
+          <section class="ai-panel sync-unavailable">
+            <div class="ai-empty-state">
+              <span class="ai-empty-icon">${icon('phone')}</span>
+              <div>
+                <strong>手机同步需要在电脑上运行题炼本地版</strong>
+                <p>在线静态版不能直接监听局域网，也不能替你启动另一台电脑上的服务。请在准备与手机互传的那台电脑上运行题炼本地版。</p>
+                <div class="sync-help">
+                  <div class="sync-help-title">在其他电脑上怎么开启</div>
+                  <ol class="sync-help-steps">
+                    <li>先安装 <a class="inline-link" href="https://nodejs.org/zh-cn/download" target="_blank" rel="noopener noreferrer">Node.js 18 或更高版本</a>。</li>
+                    <li>准备完整的题炼本地版文件夹。可以从 <a class="inline-link" href="https://github.com/kami864/kamidesune/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer">这里下载 ZIP</a> 后解压；不要只复制一个 <code>启动题炼.bat</code>，它需要和 <code>server.mjs</code>、<code>index.html</code> 等文件放在同一文件夹。</li>
+                    <li>双击文件夹里的 <code>启动题炼.bat</code>。如果双击只打开了记事本，说明这台电脑把 .bat 关联到了编辑器，不是脚本坏了：在该文件夹的资源管理器地址栏输入 <code>cmd</code> 并回车，然后运行 <code>启动题炼.bat</code>；也可以直接运行 <code>node server.mjs</code>。</li>
+                    <li>保持命令行窗口开启，在浏览器打开 <code>http://127.0.0.1:8787</code>，进入「手机同步 → 开启手机同步」，再用同一 Wi-Fi 下的手机扫码。</li>
+                  </ol>
+                  <p class="sync-help-note">如果只是想把旧电脑上的题库、答题记录和课程地图带到新电脑，请先在旧电脑「AI 设置 → 数据与备份」导出备份，再到新电脑导入。手机同步是当前电脑与手机之间的局域网互传，每台电脑的数据仍保存在各自的浏览器里。</p>
+                  <div class="sync-help-actions">
+                    <a class="btn btn-soft btn-sm" href="https://github.com/kami864/kamidesune/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer">${icon('download')}下载本地版 ZIP</a>
+                    <a class="btn btn-ghost btn-sm" href="https://nodejs.org/zh-cn/download" target="_blank" rel="noopener noreferrer">安装 Node.js ${icon('external')}</a>
+                  </div>
+                </div>
+                <p>同步只会在你点击开启后临时启用；关闭同步或退出题炼后停止，不经过云端，也不会上传 API Key 与 AI 设置。</p>
+              </div>
             </div>
-          </div>
         </section>`;
     }
     return `${head}
@@ -3893,21 +4096,64 @@
     `;
   }
 
-  function renderTypePicks() {
-    return TYPE_ORDER.map(
-      (type) => `
-        <label class="type-pick">
-          <input type="checkbox" name="types" value="${type}" checked>
-          <span class="type-pick-box">
+  function zeroTypeCounts() {
+    return Object.fromEntries(TYPE_ORDER.map((type) => [type, 0]));
+  }
+
+  function allocateTypeCountValues(total, types = TYPE_ORDER) {
+    const allowed = TYPE_ORDER.filter((type) => types.includes(type));
+    const counts = zeroTypeCounts();
+    if (!allowed.length) return counts;
+    const safeTotal = Math.max(0, Math.floor(Number(total) || 0));
+    const base = Math.floor(safeTotal / allowed.length);
+    let remainder = safeTotal % allowed.length;
+    for (const type of allowed) {
+      counts[type] = base + (remainder > 0 ? 1 : 0);
+      if (remainder > 0) remainder -= 1;
+    }
+    return counts;
+  }
+
+  function readTypeCounts(root = document) {
+    const counts = zeroTypeCounts();
+    for (const type of TYPE_ORDER) {
+      const input = root.querySelector(`[data-type-count="${type}"]`);
+      const value = Math.floor(Number(input?.value) || 0);
+      counts[type] = Math.max(0, Math.min(MAX_IMPORT_QUESTIONS, Number.isFinite(value) ? value : 0));
+    }
+    return counts;
+  }
+
+  function typeCountsTotal(counts) {
+    return TYPE_ORDER.reduce((sum, type) => sum + (Number(counts[type]) || 0), 0);
+  }
+
+  function renderTypeCountRows(counts, types = TYPE_ORDER) {
+    return types
+      .map(
+        (type) => `
+          <div class="type-count-row" data-type="${type}">
             <span class="type-pick-icon">${TYPE_META[type].mark}</span>
-            <span class="type-pick-copy">
+            <span class="type-count-copy">
               <strong>${TYPE_META[type].label}</strong>
               <small>${TYPE_META[type].desc}</small>
             </span>
-          </span>
-        </label>
-      `,
-    ).join('');
+            <label class="type-count-input">
+              <input type="number" data-type-count="${type}" min="0" max="${MAX_IMPORT_QUESTIONS}" step="1" value="${Number(counts[type]) || 0}" inputmode="numeric" aria-label="${TYPE_META[type].label}数量">
+              <span>题</span>
+            </label>
+          </div>
+        `,
+      )
+      .join('');
+  }
+
+  function syncTypeCountTotal(root = document) {
+    const totalNode = root.querySelector('[data-type-count-total]');
+    if (!totalNode) return typeCountsTotal(readTypeCounts(root));
+    const total = typeCountsTotal(readTypeCounts(root));
+    totalNode.textContent = String(total);
+    return total;
   }
 
   function renderNewPage() {
@@ -3930,7 +4176,7 @@
     const head = renderPageHead({
       eyebrow: `${icon('plus')} 新建题库`,
       title: '从一个输入，长出一套题。',
-      desc: '输入一道题、一个主题，粘贴一段资料，或者直接上传 PDF / Word / PPT 课程文件。系统会识别课程，并据此生成题库。',
+      desc: '输入一道题、一个主题，粘贴一段资料，或者直接上传 PDF / Word / PPT 文件。课程文件会识别课程并据此出题；如果识别到题库 / 题单，可以直接原题导入。',
     });
 
     const aiPane = `
@@ -4015,6 +4261,14 @@
           <strong id="fileDetectedCourse"></strong>
           <p id="fileDetectedReason"></p>
         </div>
+        <div class="file-question-bank hidden" id="fileQuestionBank">
+          <div class="file-question-head">
+            <span class="eyebrow">${icon('library')}识别为题库 / 题单</span>
+            <span class="pill" id="fileQuestionTotal"></span>
+          </div>
+          <div class="file-question-types" id="fileQuestionTypes"></div>
+          <p class="file-question-note" id="fileQuestionNote"></p>
+        </div>
         <details class="file-preview hidden" id="filePreview">
           <summary>查看提取的文本预览</summary>
           <pre id="filePreviewText"></pre>
@@ -4037,8 +4291,9 @@
           <div class="file-knowledge-result hidden" id="fileKnowledgeResult"></div>
         </div>
         <div class="form-section file-engine-section">
-          <div class="form-section-title">出题方式 <small>识别课程后，用 AI 或本地引擎出题</small></div>
+          <div class="form-section-title">出题方式 <small>题库文件可原题导入；其他文件用 AI 或本地引擎出题</small></div>
           <div class="segmented" data-segment="engine" data-target="fileEngine" role="group" aria-label="文件出题方式">
+            <button class="segment hidden" type="button" data-value="original" id="fileEngineOriginal">原题导入</button>
             <button class="segment ${fileEngineDefault === 'ai' ? 'is-active' : ''}" type="button" data-value="ai">AI 出题</button>
             <button class="segment ${fileEngineDefault === 'local' ? 'is-active' : ''}" type="button" data-value="local">本地出题</button>
           </div>
@@ -4058,7 +4313,7 @@
             ${icon('layers')} 本地资料出题
           </button>
           <button class="mode-tab" type="button" role="tab" id="modeTabFile" aria-selected="false" aria-controls="filePane" data-mode-tab="file">
-            ${icon('file')} 文件识别出题
+            ${icon('file')} 文件识别 / 题单导入
           </button>
         </div>
         ${aiPane}
@@ -4071,35 +4326,25 @@
           </div>
         </div>
         <div class="form-section">
-          <div class="form-section-title">出题设置 <small>最多 100 题，题量越大耗时越久</small></div>
-          <div class="field-row count-difficulty-row">
-            <div class="field">
-              <div class="field-label">题目数量 <small>最多 100 题</small></div>
-              <div class="segmented" data-segment="count" data-target="newCount" role="group" aria-label="题目数量">
-                ${AI_COUNT_OPTIONS.map(
-                  (count) => `<button class="segment ${count === 10 ? 'is-active' : ''}" type="button" data-value="${count}">${count} 题</button>`,
-                ).join('')}
-              </div>
-              <input type="hidden" id="newCount" value="10">
+          <div class="form-section-title">出题设置 <small>分别填写各题型数量；AI / 本地出题合计最多 100 题</small></div>
+          <div class="field" id="difficultyBlock">
+            <div class="field-label">难度</div>
+            <div class="segmented" data-segment="difficulty" data-target="newDifficulty" role="group" aria-label="难度">
+              ${Object.entries(DIFFICULTY_META)
+                .map(
+                  ([key, meta]) =>
+                    `<button class="segment ${key === 'medium' ? 'is-active' : ''}" type="button" data-value="${key}">${meta.label}</button>`,
+                )
+                .join('')}
             </div>
-            <div class="field" id="difficultyBlock">
-              <div class="field-label">难度</div>
-              <div class="segmented" data-segment="difficulty" data-target="newDifficulty" role="group" aria-label="难度">
-                ${Object.entries(DIFFICULTY_META)
-                  .map(
-                    ([key, meta]) =>
-                      `<button class="segment ${key === 'medium' ? 'is-active' : ''}" type="button" data-value="${key}">${meta.label}</button>`,
-                  )
-                  .join('')}
-              </div>
-              <input type="hidden" id="newDifficulty" value="medium">
-            </div>
+            <input type="hidden" id="newDifficulty" value="medium">
           </div>
-          <div class="form-section" id="typeBlock">
-            <div class="form-section-title">题型 <small>至少选择一种</small></div>
-            <div class="type-picks">
-              ${renderTypePicks()}
+          <div class="form-section" id="typeCountBlock">
+            <div class="form-section-title">题目数量（按题型） <small>填 0 表示不生成该题型</small></div>
+            <div class="type-count-list">
+              ${renderTypeCountRows(allocateTypeCountValues(10, TYPE_ORDER))}
             </div>
+            <div class="type-count-total">合计 <strong data-type-count-total>10</strong> 题</div>
           </div>
         </div>
         <div class="generate-row">
@@ -4138,7 +4383,7 @@
         <div class="side-card">
           <div class="side-card-title">${icon('lightbulb')} 出题小贴士</div>
           <div class="side-tip"><span>${icon('target')}</span><div>题目越具体，生成的题越贴合。比如「TCP 三次握手」比「计算机网络」更聚焦。</div></div>
-          <div class="side-tip"><span>${icon('file')}</span><div>上传 PDF、Word、PPT 或文本文件后，系统会根据文件名和内容识别课程；识别结果可以手动修改。</div></div>
+          <div class="side-tip"><span>${icon('file')}</span><div>上传 PDF、Word、PPT 或文本文件后，系统会识别课程；如果文件是题库或题单，还可以保留原题直接导入，不调用 AI。</div></div>
           <div class="side-tip"><span>${icon('shield')}</span><div>没有 API Key？上传课程文件或粘贴资料后选择“本地出题”，完全离线也能生成题库。</div></div>
           <a class="side-help" href="#/settings">${icon('key')} 没有准备好 AI 接口？去设置 ${icon('arrow-right')}</a>
         </div>
@@ -4325,6 +4570,11 @@
     const fileCategory = $('#fileCategory');
     const fileDetectedCourse = $('#fileDetectedCourse');
     const fileDetectedReason = $('#fileDetectedReason');
+    const fileQuestionBank = $('#fileQuestionBank');
+    const fileQuestionTotal = $('#fileQuestionTotal');
+    const fileQuestionTypes = $('#fileQuestionTypes');
+    const fileQuestionNote = $('#fileQuestionNote');
+    const fileEngineOriginal = $('#fileEngineOriginal');
     const filePreview = $('#filePreview');
     const filePreviewText = $('#filePreviewText');
     const fileWarning = $('#fileWarning');
@@ -4355,8 +4605,28 @@
     let courseAnalysisRequestId = 0;
     let courseAnalysisController = null;
     let lastAutoTitle = '';
+    const defaultFileEngine = getAiStatus().ready ? 'ai' : 'local';
+    const defaultTypeCounts = allocateTypeCountValues(10, TYPE_ORDER);
 
-    const fileEngine = () => (fileEngineInput && fileEngineInput.value === 'local' ? 'local' : 'ai');
+    const fileEngine = () => {
+      const value = fileEngineInput?.value || '';
+      if (value === 'original' && fileState?.parsed?.recognized) return 'original';
+      return value === 'local' ? 'local' : 'ai';
+    };
+    const setTypeCountValues = (counts) => {
+      for (const type of TYPE_ORDER) {
+        const input = $(`[data-type-count="${type}"]`, form);
+        if (input) input.value = String(Math.max(0, Number(counts?.[type]) || 0));
+      }
+      syncTypeCountTotal(form);
+    };
+    const setFileEngineValue = (value) => {
+      if (!fileEngineInput) return;
+      fileEngineInput.value = value;
+      for (const button of $$('[data-segment="engine"] .segment', form)) {
+        button.classList.toggle('is-active', button.dataset.value === fileEngine());
+      }
+    };
     const difficultyLabel = () => DIFFICULTY_META[$('#newDifficulty')?.value]?.label || DIFFICULTY_META.medium.label;
     const currentFileCourse = () => courseNameInput?.value.trim() || fileState?.detected?.course || '综合课程';
     const courseWasEdited = () =>
@@ -4365,7 +4635,9 @@
 
     const updateFileEngineHint = () => {
       if (!fileEngineHint) return;
-      if (fileEngine() === 'ai') {
+      if (fileEngine() === 'original') {
+        fileEngineHint.textContent = '直接导入识别到的原题，保留题干、选项、答案、解析和评分点，不调用 AI；可在下方修改各题型的导入数量。';
+      } else if (fileEngine() === 'ai') {
         const status = getAiStatus();
         fileEngineHint.textContent = status.ready
           ? 'AI 会参考初步识别结果，结合文件内容确定课程并出题；如果手动修改了课程名称，会以你的填写为准。'
@@ -4400,12 +4672,16 @@
         generateNoteText.textContent = '本地生成完全离线，不发送网络请求，也不消耗任何额度。';
       } else {
         const useAi = engine === 'ai';
-        generateBtnLabel.textContent = useAi ? 'AI 识别并出题' : '从文件生成题库';
-        if (generateBtnIcon) generateBtnIcon.setAttribute('href', useAi ? '#ico-sparkles' : '#ico-file');
+        generateBtnLabel.textContent =
+          engine === 'original' ? '原题导入题库' : useAi ? 'AI 识别并出题' : '从文件生成题库';
+        if (generateBtnIcon) generateBtnIcon.setAttribute('href', engine === 'original' ? '#ico-library' : useAi ? '#ico-sparkles' : '#ico-file');
         titleInput.placeholder = '不填则根据文件自动命名';
-        generateNoteText.textContent = useAi
-          ? 'AI 只会收到文件提取出的文字，不会上传原始文件；生成的题目保存在本机。'
-          : '本地出题完全离线；生成的题目保存在本机。';
+        generateNoteText.textContent =
+          engine === 'original'
+            ? '原题导入只整理为本机题库，不调用 AI，不改写题干、选项、答案与解析。'
+            : useAi
+              ? 'AI 只会收到文件提取出的文字，不会上传原始文件；生成的题目保存在本机。'
+              : '本地出题完全离线；生成的题目保存在本机。';
       }
       updateFileEngineHint();
     };
@@ -4492,6 +4768,8 @@
       if (!fileState) {
         fileCard?.classList.add('hidden');
         fileDetected?.classList.add('hidden');
+        fileQuestionBank?.classList.add('hidden');
+        fileEngineOriginal?.classList.add('hidden');
         filePreview?.classList.add('hidden');
         fileWarning?.classList.add('hidden');
         if (fileDropTitle) fileDropTitle.textContent = '点击选择，或把课程文件拖到这里';
@@ -4524,6 +4802,31 @@
       if (fileCategory) fileCategory.textContent = `${detected.category || '综合'} · 置信度 ${detected.confidenceLabel || '低'}`;
       if (fileDetectedCourse) fileDetectedCourse.textContent = detected.course;
       if (fileDetectedReason) fileDetectedReason.textContent = detected.reason;
+      const parsed = fileState.parsed;
+      const isBankFile = Boolean(parsed?.recognized && parsed.questions?.length);
+      fileEngineOriginal?.classList.toggle('hidden', !isBankFile);
+      if (fileQuestionBank) {
+        fileQuestionBank.classList.toggle('hidden', !isBankFile);
+        if (isBankFile) {
+          if (fileQuestionTotal) {
+            fileQuestionTotal.textContent = `共 ${parsed.total} 道题${parsed.skipped ? ` · 跳过 ${parsed.skipped} 道` : ''}`;
+          }
+          if (fileQuestionTypes) {
+            fileQuestionTypes.innerHTML = TYPE_ORDER.filter((type) => (parsed.counts?.[type] || 0) > 0)
+              .map(
+                (type) =>
+                  `<span class="file-question-type">${TYPE_META[type].short} <strong>${parsed.counts[type]}</strong> 道</span>`,
+              )
+              .join('');
+          }
+          if (fileQuestionNote) {
+            const parsedWarnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
+            fileQuestionNote.textContent = `已按识别结果填好下方的各题型数量，并默认选择「原题导入」。可直接导入，也可以修改各题型数量；原题导入按原顺序选取，不调用 AI，不会改写题目。${
+              parsedWarnings.length ? ` ${parsedWarnings.slice(0, 2).join(' ')}` : ''
+            }`;
+          }
+        }
+      }
       filePreview?.classList.remove('hidden');
       if (filePreviewText) {
         const preview = result.text.slice(0, 1600);
@@ -4576,13 +4879,24 @@
           metadata: result.metadata,
           metadataText: result.metadataText,
         });
+        const parsed = QuestionParser
+          ? QuestionParser.parseQuestionBank(result.text)
+          : { recognized: false, total: 0, counts: zeroTypeCounts(), questions: [], warnings: [], skipped: 0, truncated: false };
         cancelCourseAnalysis();
-        fileState = { file, result, detected, knowledgeAnalysis: null };
+        fileState = { file, result, detected, parsed, knowledgeAnalysis: null };
+        if (parsed.recognized) {
+          setFileEngineValue('original');
+          setTypeCountValues(parsed.counts);
+        } else {
+          if (fileEngineInput?.value === 'original') setFileEngineValue(defaultFileEngine);
+          setTypeCountValues(defaultTypeCounts);
+        }
         if (!titleInput.value.trim() || titleInput.value.trim() === lastAutoTitle) {
           titleInput.value = detected.suggestedTitle || '';
         }
         lastAutoTitle = detected.suggestedTitle || '';
         renderFileState();
+        applyModeUi();
       } catch (error) {
         if (requestId === fileRequestId) {
           showGenError('文件读取失败', error.userMessage || error.message || '无法读取这个文件。');
@@ -4624,6 +4938,17 @@
         });
       }
     }
+
+    form.addEventListener('input', (event) => {
+      if (!(event.target instanceof Element) || !event.target.matches('[data-type-count]')) return;
+      syncTypeCountTotal(form);
+    });
+    form.addEventListener('change', (event) => {
+      if (!(event.target instanceof Element) || !event.target.matches('[data-type-count]')) return;
+      const value = Math.max(0, Math.min(MAX_IMPORT_QUESTIONS, Math.floor(Number(event.target.value) || 0)));
+      event.target.value = String(value);
+      syncTypeCountTotal(form);
+    });
 
     for (const button of $$('[data-example-topic]', form)) {
       button.addEventListener('click', () => {
@@ -4693,7 +5018,10 @@
       fileRequestId += 1;
       if (titleWasAuto) titleInput.value = '';
       lastAutoTitle = '';
+      if (fileEngineInput?.value === 'original') setFileEngineValue(defaultFileEngine);
+      setTypeCountValues(defaultTypeCounts);
       renderFileState();
+      applyModeUi();
       clearGenError();
     });
 
@@ -4710,16 +5038,76 @@
       if (ui.generating || fileBusy) return;
 
       const title = titleInput.value.trim();
-      const count = Math.max(1, Math.min(100, Number($('#newCount').value) || 10));
+      const typeCounts = readTypeCounts(form);
+      const types = TYPE_ORDER.filter((type) => typeCounts[type] > 0);
+      const count = typeCountsTotal(typeCounts);
       const difficulty = $('#newDifficulty').value || 'medium';
-      const types = $$('input[name="types"]:checked', form).map((input) => input.value);
       if (!types.length) {
-        showGenError('还没有选择题型', '至少保留一种题型，才能生成题目。');
+        showGenError('还没有设置题目数量', '至少给一种题型填写大于 0 的数量，才能生成或导入题目。');
         return;
       }
 
       const fromFile = mode === 'file';
       const engine = fileEngine();
+
+      if (fromFile && engine === 'original') {
+        if (!fileState?.parsed?.recognized) {
+          showGenError('没有识别到题库', '这个文件没有被识别成题单，请改用「AI 出题」或「本地出题」，或检查题库格式后重新上传。');
+          return;
+        }
+        const parsed = fileState.parsed;
+        const overLimitType = TYPE_ORDER.find((type) => typeCounts[type] > (parsed.counts?.[type] || 0));
+        if (overLimitType) {
+          showGenError(
+            '导入数量超过了识别数量',
+            `识别到${TYPE_META[overLimitType].label} ${parsed.counts?.[overLimitType] || 0} 道，无法导入 ${typeCounts[overLimitType]} 道。请调低该题型数量后再试。`,
+          );
+          return;
+        }
+        const taken = zeroTypeCounts();
+        const selectedQuestions = [];
+        for (const question of parsed.questions) {
+          const type = question.type;
+          if (!TYPE_ORDER.includes(type) || taken[type] >= typeCounts[type]) continue;
+          taken[type] += 1;
+          selectedQuestions.push(question);
+        }
+        const safeQuestions = selectedQuestions
+          .map((question) => sanitizeQuestion({ ...question, id: uid('q') }))
+          .filter(Boolean);
+        if (!safeQuestions.length) {
+          showGenError('原题导入失败', '识别出的题目没有通过数据校验，请检查文件内容后重试，或改用 AI / 本地出题。');
+          return;
+        }
+        const finalSubject = currentFileCourse();
+        const finalTitle = title || currentFileTitle();
+        const fileSummary = Extractor.formatFileSummary(fileState.result);
+        const finalDescription = `原题导入自「${truncate(fileState.file.name, 54)}」，识别为「${finalSubject}」，共 ${safeQuestions.length} 道题。${fileSummary}。保留原题干、选项、答案与解析，未调用 AI。`;
+        const bank = addGeneratedBank({
+          title: finalTitle,
+          subject: finalSubject,
+          description: finalDescription,
+          questions: safeQuestions,
+          kind: 'import',
+          knowledgeAnalysis: fileState.knowledgeAnalysis || null,
+        });
+        navigate(`bank/${encodeURIComponent(bank.id)}`);
+        const skippedBySelection = parsed.total - safeQuestions.length;
+        toast(
+          `已原题导入 ${bank.questions.length} 道题${skippedBySelection > 0 ? `（按题型选择，省略 ${skippedBySelection} 道）` : ''}`,
+          'success',
+          skippedBySelection > 0 ? 6000 : 4000,
+        );
+        return;
+      }
+
+      if (count > MAX_GENERATE_QUESTIONS) {
+        showGenError(
+          '题目数量超过上限',
+          `AI / 本地出题合计最多 ${MAX_GENERATE_QUESTIONS} 题，请调低下方各题型数量。若上传的是题单，可以选择「原题导入」导入超过 100 题的题库。`,
+        );
+        return;
+      }
 
       if (mode === 'local' || (fromFile && engine === 'local')) {
         let materialText = '';
@@ -4741,7 +5129,7 @@
         const generationTitle = fromFile ? currentFileTitle() : title;
         let result;
         try {
-          result = generateFromLocalMaterial({ material: materialText, count, types, title: generationTitle });
+          result = generateFromLocalMaterial({ material: materialText, count, types, typeCounts, title: generationTitle });
         } catch (error) {
           showGenError('生成失败', error.userMessage || error.message || '资料生成失败。');
           return;
@@ -4818,6 +5206,7 @@
           title: fromFile ? currentFileTitle() : title,
           count,
           types,
+          typeCounts,
           difficulty,
           config: {
             provider: settings.provider,
@@ -5952,6 +6341,25 @@
 
   function quizFeedbackHtml(question, result) {
     if (!result) return '';
+    if (question.type === 'essay') {
+      const score = scoreEssayAnswer(question, result.given);
+      const full = result.isCorrect;
+      const label = full ? '回答正确' : score.earned > 0 ? '部分得分' : '回答错误';
+      return `
+        <div class="answer-feedback ${full ? 'is-correct' : 'is-wrong'} ${!full && score.earned > 0 ? 'is-partial' : ''}" role="status">
+          <span class="feedback-icon">${icon(full ? 'circle-check' : 'circle-x')}</span>
+          <div class="feedback-copy">
+            <div class="feedback-title">${label} · ${score.earned} / ${score.maxScore} 分</div>
+            <div class="feedback-answer">
+              参考答案：<strong>${esc(correctAnswerDisplay(question))}</strong><br>
+              你的作答：<strong>${esc(givenAnswerDisplay(question, result.given))}</strong>
+            </div>
+            ${essayRubricHtml(question, result.given, true)}
+            <div class="feedback-explain"><strong>解析：</strong>${esc(question.explanation || '暂无解析。')}</div>
+          </div>
+        </div>
+      `;
+    }
     return `
       <div class="answer-feedback ${result.isCorrect ? 'is-correct' : 'is-wrong'}" role="status">
         <span class="feedback-icon">${icon(result.isCorrect ? 'circle-check' : 'circle-x')}</span>
@@ -5972,12 +6380,13 @@
 
   function quizFootnoteHtml(question, result) {
     if (ui.quiz?.mode === 'exam') {
-      return question.type === 'multi'
-        ? `${icon('keyboard')} 多选题：可选多个选项 · ← → 切换题目 · Enter 下一题`
-        : `${icon('keyboard')} ← → 切换题目 · Enter 下一题 · 可随时交卷`;
+      if (question.type === 'multi') return `${icon('keyboard')} 多选题：可选多个选项 · ← → 切换题目 · Enter 下一题`;
+      if (question.type === 'essay') return `${icon('keyboard')} 大题：可输入关键词或关键步骤 · ← → 切换题目 · 可随时交卷`;
+      return `${icon('keyboard')} ← → 切换题目 · Enter 下一题 · 可随时交卷`;
     }
     if (result) return `${icon('keyboard')} 按 Enter 进入下一题`;
     if (question.type === 'fill') return `${icon('keyboard')} 输入答案后按 Enter 提交`;
+    if (question.type === 'essay') return `${icon('keyboard')} 输入关键词或关键步骤，按 Ctrl + Enter 提交`;
     if (question.type === 'multi') return `${icon('keyboard')} 多选题：点击或按 A-F 选择多个选项，按 Enter 提交`;
     return `${icon('keyboard')} 按 A / B / C / D 选择，按 Enter 提交`;
   }
@@ -6027,6 +6436,16 @@
         <div class="quiz-fill">
           <label class="fill-label" for="fillAnswerInput">你的答案</label>
           <input class="fill-input" id="fillAnswerInput" type="text" value="${esc(value ?? '')}" placeholder="在这里输入答案" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="填写答案" ${result ? 'disabled' : ''}>
+        </div>
+      `;
+    } else if (question.type === 'essay') {
+      const value = result ? result.given : draft;
+      answerArea = `
+        <div class="quiz-essay">
+          <div class="quiz-essay-hint">${icon('info')}<span>大题按关键词 / 关键步骤给分：写全要点可以拿到更高分，部分命中也能得分。</span></div>
+          <label class="fill-label" for="essayAnswerInput">你的作答</label>
+          <textarea class="essay-input" id="essayAnswerInput" rows="7" placeholder="写出关键词、关键步骤或完整作答……" spellcheck="false" aria-label="大题作答" ${result ? 'disabled' : ''}>${esc(value ?? '')}</textarea>
+          ${result ? '' : '<div class="quiz-essay-tip">练习模式下可用 Ctrl + Enter 提交；提交后会显示得分、命中的关键词和失分点。</div>'}
         </div>
       `;
     } else if (question.type === 'multi') {
@@ -6125,6 +6544,15 @@
     const accuracy = total ? correct / total : 0;
     const ringClass = accuracy >= 0.8 ? '' : accuracy >= 0.6 ? 'mid' : 'low';
     const ringOffset = SCORE_RING_CIRCUMFERENCE * (1 - accuracy);
+    let essayEarned = 0;
+    let essayMax = 0;
+    for (const answer of answers) {
+      const question = findQuestion(bank, answer.questionId);
+      if (!question || question.type !== 'essay') continue;
+      const score = scoreEssayAnswer(question, answer.given);
+      essayEarned += score.earned;
+      essayMax += score.maxScore;
+    }
 
     let title = '先把这一套错题弄懂。';
     if (wrong === 0) title = '漂亮，全部答对。';
@@ -6136,7 +6564,10 @@
     if (wrong === 0) {
       sub = `全部答对，共 ${total} 题。这样的状态，值得再来一套。`;
     } else if (correct === 0) {
-      sub = `这次还没有答对，但每道错题都已经给出正确答案与解析。先只练错题，把不会的炼会。`;
+      sub =
+        essayMax > 0 && essayEarned > 0
+          ? `这次还没有题目拿到满分，但主观题已得到 ${essayEarned} / ${essayMax} 分。每道待订正题目都给出了参考答案与评分点。`
+          : `这次还没有答对，但每道错题都已经给出正确答案与解析。先只练错题，把不会的炼会。`;
     } else {
       sub = `共 ${total} 题，答对 ${correct} 题，错误 ${wrong} 题${unanswered ? `（其中未作答 ${unanswered} 题）` : ''}。错题已更新到错题本。`;
     }
@@ -6147,7 +6578,16 @@
       const question = findQuestion(bank, answer.questionId);
       if (!question) continue;
       const position = bank.questions.findIndex((item) => item.id === question.id) + 1;
-      const meta = `${questionTypeBadge(question.type)} <span class="stat-warn">${isAnswerProvided(answer.given) ? '答错' : '未作答'}</span>`;
+      const essayScore =
+        question.type === 'essay' && isAnswerProvided(answer.given) ? scoreEssayAnswer(question, answer.given) : null;
+      const statusText = !isAnswerProvided(answer.given)
+        ? '未作答'
+        : essayScore
+          ? essayScore.earned > 0
+            ? `部分得分 ${essayScore.earned} / ${essayScore.maxScore}`
+            : `0 / ${essayScore.maxScore} 分`
+          : '答错';
+      const meta = `${questionTypeBadge(question.type)} <span class="stat-warn">${statusText}</span>`;
       wrongRows.push(
         questionDetailsHtml({
           position: position || 1,
@@ -6217,10 +6657,15 @@
                 <p class="summary-sub">${sub}</p>
                 <div class="summary-stats">
                   <div class="summary-stat"><strong>${correct}</strong><span>答对</span></div>
-                  <div class="summary-stat"><strong>${answeredWrong}</strong><span>答错</span></div>
+                  <div class="summary-stat"><strong>${answeredWrong}</strong><span>${essayMax > 0 ? '答错 / 未满分' : '答错'}</span></div>
                   <div class="summary-stat"><strong>${unanswered}</strong><span>未作答</span></div>
-                  <div class="summary-stat"><strong>${formatDurationText(attempt.durationSec)}</strong><span>用时</span></div>
+                    <div class="summary-stat"><strong>${formatDurationText(attempt.durationSec)}</strong><span>用时</span></div>
                 </div>
+                ${
+                  essayMax > 0
+                    ? `<div class="summary-essay-score">${icon('target')}<span>主观题得分</span><strong>${essayEarned}</strong><span>/ ${essayMax} 分（须拿满分才计为答对）</span></div>`
+                    : ''
+                }
               </div>
             </div>
             <div class="summary-actions">
@@ -6244,11 +6689,12 @@
     if (quiz.results[question.id]) return;
     const given = normalizeGivenAnswer(question, quiz.drafts[question.id]);
     if (!isAnswerProvided(given)) {
-      toast(question.type === 'multi' ? '请至少选择一个选项。' : '请先选择或填写一个答案。', 'info');
+      toast(question.type === 'multi' ? '请至少选择一个选项。' : question.type === 'essay' ? '请先写下你的作答。' : '请先选择或填写一个答案。', 'info');
       if (question.type === 'fill') $('#fillAnswerInput')?.focus();
+      if (question.type === 'essay') $('#essayAnswerInput')?.focus();
       return;
     }
-    quiz.results[question.id] = { given, isCorrect: isGivenCorrect(question, given) };
+    quiz.results[question.id] = gradeAnswerRecord(question, given);
     renderQuiz({ preserveScroll: true });
     requestAnimationFrame(() => {
       const feedback = $('.answer-feedback');
@@ -6260,7 +6706,7 @@
     const quiz = ui.quiz;
     if (!quiz || quiz.finished) return;
     const question = getCurrentQuizQuestion();
-    if (!question || question.type === 'fill') return;
+    if (!question || question.type === 'fill' || question.type === 'essay') return;
     if (quiz.mode === 'practice' && quiz.results[question.id]) return;
     if (question.type === 'multi') {
       const value = Number(rawValue);
@@ -6354,11 +6800,17 @@
       const raw = quiz.mode === 'practice' ? quiz.results[question.id]?.given : quiz.drafts[question.id];
       const given = normalizeGivenAnswer(question, raw);
       const provided = isAnswerProvided(given);
-      return {
+      const record = gradeAnswerRecord(question, provided ? given : null);
+      const answer = {
         questionId: question.id,
         given: provided ? given : null,
-        isCorrect: provided && isGivenCorrect(question, given),
+        isCorrect: record.isCorrect,
       };
+      if (question.type === 'essay') {
+        answer.earned = record.earned;
+        answer.maxScore = record.maxScore;
+      }
+      return answer;
     });
     const correct = answers.filter((answer) => answer.isCorrect).length;
     const total = answers.length;
@@ -6775,7 +7227,7 @@
 
   function handleDocumentInput(event) {
     const target = event.target;
-    if (!(target instanceof Element) || !target.classList.contains('fill-input')) return;
+    if (!(target instanceof Element) || !(target.classList.contains('fill-input') || target.classList.contains('essay-input'))) return;
     const quiz = ui.quiz;
     if (!quiz || quiz.finished) return;
     const question = getCurrentQuizQuestion();
@@ -6835,7 +7287,6 @@
     }
 
     if (modalOpen || overlayOpen) return;
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
     const quiz = ui.quiz;
     if (!quiz || quiz.finished) return;
 
@@ -6844,12 +7295,19 @@
       target instanceof Element && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
 
     if (isTyping) {
+      if (target.classList.contains('essay-input') && key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        handleQuizEnter();
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (target.classList.contains('fill-input') && key === 'Enter') {
         event.preventDefault();
         handleQuizEnter();
       }
       return;
     }
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
 
     if (key === 'Enter') {
       if (target instanceof Element && target.closest('button, a, summary, input, textarea, select')) return;
@@ -6870,7 +7328,7 @@
     }
 
     const question = getCurrentQuizQuestion();
-    if (!question || question.type === 'fill') return;
+    if (!question || question.type === 'fill' || question.type === 'essay') return;
     if (quiz.mode === 'practice' && quiz.results[question.id]) return;
 
     let index = -1;
