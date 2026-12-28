@@ -18,6 +18,19 @@
   const LOCAL_MATERIAL_MAX = 24000;
   const DETECT_MATERIAL_MAX = 18000;
   const MAX_ZIP_ENTRY_BYTES = 80 * 1024 * 1024;
+  const MAX_DOCX_IMAGES = 12;
+  const MAX_DOCX_IMAGE_BYTES = 1000 * 1000;
+  const MAX_DOCX_IMAGES_TOTAL_BYTES = 2 * 1000 * 1000;
+  const MAX_DOCX_IMAGE_UNZIP_BYTES = 8 * 1024 * 1024;
+  const DOCX_IMAGE_MIME = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    gif: 'image/gif',
+    webp: 'image/webp',
+    bmp: 'image/bmp',
+  };
+  const RELATIONSHIP_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
   const TEXT_EXTENSIONS = new Set(['txt', 'md', 'markdown', 'html', 'htm']);
   const SUPPORTED_EXTENSIONS = ['pdf', 'docx', 'doc', 'pptx', 'txt', 'md', 'markdown', 'html', 'htm'];
@@ -409,9 +422,26 @@
     const skipTags = new Set(options.skipTags || []);
     const tabText = options.tabText ?? '\t';
     const breakText = options.breakText ?? '\n';
+    const imageRegistry = options.imageRegistry || null;
+    const seenImageIds = new Set();
     const walk = (current) => {
       if (!current || current.nodeType !== 1) return;
       const localName = current.localName;
+      if (imageRegistry && (localName === 'blip' || localName === 'imagedata')) {
+        const relationshipId =
+          current.getAttributeNS(RELATIONSHIP_NS, 'embed') ||
+          current.getAttributeNS(RELATIONSHIP_NS, 'link') ||
+          current.getAttributeNS(RELATIONSHIP_NS, 'id') ||
+          current.getAttribute('r:embed') ||
+          current.getAttribute('r:id') ||
+          current.getAttribute('o:relid');
+        const image = relationshipId ? imageRegistry.byId?.get(relationshipId) : null;
+        if (image && !seenImageIds.has(image.id)) {
+          seenImageIds.add(image.id);
+          result += `[[题炼图片:${image.id}]]`;
+        }
+        return;
+      }
       if (localName === textTag) {
         result += current.textContent || '';
         return;
@@ -444,6 +474,88 @@
     return '';
   }
 
+  function docxImagePath(target) {
+    const value = String(target || '').replace(/\\/g, '/').trim();
+    if (!value || /^[a-z][a-z0-9+.-]*:/i.test(value)) return '';
+    try {
+      const url = new URL(value, 'https://docx.invalid/word/document.xml');
+      return decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+    } catch {
+      return value.replace(/^\/+/, '');
+    }
+  }
+
+  function bytesToBase64(bytes) {
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let start = 0; start < bytes.length; start += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(start, Math.min(start + chunkSize, bytes.length)));
+    }
+    return btoa(binary);
+  }
+
+  function buildDocxImageRegistry(files) {
+    const images = [];
+    const byId = new Map();
+    const byTarget = new Map();
+    let skipped = 0;
+    let unsupportedImages = 0;
+    let totalBytes = 0;
+    const unsupportedTargets = new Set();
+    const relBytes = files['word/_rels/document.xml.rels'];
+    if (!relBytes) return { images, byId, skipped, unsupportedImages };
+    let relDoc;
+    try {
+      relDoc = parseXmlDocument(decodeXmlBytes(relBytes), 'Word 图片关系');
+    } catch {
+      return { images, byId, skipped, unsupportedImages };
+    }
+    const relationships = Array.from(relDoc.getElementsByTagNameNS('*', 'Relationship'));
+    for (const relationship of relationships) {
+      const type = String(relationship.getAttribute('Type') || '');
+      if (!/\/image$/i.test(type)) continue;
+      if (String(relationship.getAttribute('TargetMode') || '').toLowerCase() === 'external') continue;
+      const relationshipId = relationship.getAttribute('Id');
+      if (!relationshipId) continue;
+      const target = docxImagePath(relationship.getAttribute('Target'));
+      if (!target) continue;
+      if (byTarget.has(target)) {
+        byId.set(relationshipId, byTarget.get(target));
+        continue;
+      }
+      const extension = (target.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
+      if (extension === 'wmf' || extension === 'emf') {
+        if (!unsupportedTargets.has(target)) {
+          unsupportedTargets.add(target);
+          unsupportedImages += 1;
+        }
+        continue;
+      }
+      const data = files[target];
+      if (!data || !data.length) continue;
+      const mime = DOCX_IMAGE_MIME[extension];
+      if (!mime) continue;
+      if (
+        data.length > MAX_DOCX_IMAGE_BYTES ||
+        totalBytes + data.length > MAX_DOCX_IMAGES_TOTAL_BYTES ||
+        images.length >= MAX_DOCX_IMAGES
+      ) {
+        skipped += 1;
+        continue;
+      }
+      const image = {
+        id: images.length + 1,
+        dataUrl: `data:${mime};base64,${bytesToBase64(data)}`,
+        name: target.split('/').pop() || `图片 ${images.length + 1}`,
+      };
+      images.push(image);
+      byTarget.set(target, image);
+      byId.set(relationshipId, image);
+      totalBytes += data.length;
+    }
+    return { images, byId, skipped, unsupportedImages };
+  }
+
   function paragraphTexts(doc, textTag, options = {}) {
     const paragraphs = Array.from(doc.getElementsByTagNameNS('*', 'p'));
     const lines = [];
@@ -470,6 +582,11 @@
       files = globalThis.fflate.unzipSync(bytes, {
         filter: (file) => {
           if (file.originalSize > MAX_ZIP_ENTRY_BYTES) return false;
+          if (file.name === 'word/_rels/document.xml.rels') return true;
+          if (/^word\/media\//i.test(file.name)) {
+            const extension = (file.name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || '';
+            return Boolean(DOCX_IMAGE_MIME[extension]) && file.originalSize <= MAX_DOCX_IMAGE_UNZIP_BYTES;
+          }
           return (
             file.name === 'word/document.xml' ||
             file.name === 'docProps/core.xml' ||
@@ -492,8 +609,11 @@
     }
 
     const documentXml = parseXmlDocument(decodeXmlBytes(files['word/document.xml']), 'Word 正文');
+    const imageRegistry = buildDocxImageRegistry(files);
+    const formulaObjectCount = documentXml.getElementsByTagNameNS('*', 'object').length;
     const bodyLines = paragraphTexts(documentXml, 't', {
       skipTags: ['pPr', 'rPr', 'instrText', 'delText', 'moveFrom', 'moveTo'],
+      imageRegistry,
     });
 
     let metadata = {};
@@ -541,7 +661,18 @@
       charCount: text.length,
       metadata,
       metadataText,
-      warnings: [],
+      warnings: [
+        ...(imageRegistry.skipped ? [`文件中有 ${imageRegistry.skipped} 张图片超过大小或数量限制，已省略。`] : []),
+        ...(formulaObjectCount || imageRegistry.unsupportedImages
+          ? [
+              formulaObjectCount
+                ? `检测到 ${formulaObjectCount} 个公式或嵌入对象（如 Word 公式 / WMF 图片），当前无法读取其中的公式内容。公式较多的试卷暂不能完整导入，建议先把公式转为可编辑文字或 LaTeX 后再上传。`
+                : `检测到 ${imageRegistry.unsupportedImages} 张 WMF / EMF 公式图片，浏览器无法读取或显示其中的公式内容。公式较多的试卷暂不能完整导入，建议先把公式转为可编辑文字或 LaTeX 后再上传。`,
+            ]
+          : []),
+      ],
+      images: imageRegistry.images,
+      formulaObjectCount,
     };
   }
 
@@ -892,6 +1023,8 @@
       paragraphCount: result.paragraphCount || 0,
       charCount: text.length,
       text,
+      images: Array.isArray(result.images) ? result.images : [],
+      formulaObjectCount: result.formulaObjectCount || 0,
       metadata: result.metadata || {},
       metadataText: result.metadataText || '',
       warnings,

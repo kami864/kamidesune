@@ -222,6 +222,42 @@ check(
 );
 check(parsedWithTable.questions[0]?.answer === 2 && parsedWithTable.questions[0]?.options?.join('|') === '甲|乙|丙|丁', '含表格的题目选项与答案仍能正确解析');
 
+console.log('7. 整图选项与题目配图');
+const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
+const figureText = `选 择 题
+1．从图片中选择正确答案（ ）
+[[题炼图片:1]]
+答案：B
+2．普通文字题
+A．甲 B．乙 C．丙 D．丁
+答案：C
+简 答 题
+1．结合图片说明材料内容。
+[[题炼图片:2]]
+参考答案：图片反映了近代史的重要事件。`;
+const parsedFigures = Parser.parseQuestionBank(figureText, {
+  images: [
+    { id: 1, dataUrl: tinyPng },
+    { id: 2, dataUrl: tinyPng },
+  ],
+});
+check(parsedFigures.total === 3 && parsedFigures.skipped === 0, '整图选项题与带图简答题都能导入');
+check(parsedFigures.counts.single === 2 && parsedFigures.counts.essay === 1, '整图选择题识别为选择题而不是填空题');
+const figureChoice = parsedFigures.questions[0];
+check(
+  figureChoice.type === 'single' &&
+    figureChoice.answer === 1 &&
+    figureChoice.options?.join('|') === '图 A|图 B|图 C|图 D',
+  '没有文字选项时生成 A/B/C/D 选项并匹配答案 B',
+);
+check(figureChoice.figures?.length === 1 && figureChoice.figures[0] === tinyPng, '选择题保留原始题目配图');
+check(figureChoice.stem === '从图片中选择正确答案（ ）' && !figureChoice.stem.includes('题炼图片'), '图片标记不会混入题干');
+check(parsedFigures.questions[1].options?.join('|') === '甲|乙|丙|丁', '普通文字选择题不受图片题影响');
+check(parsedFigures.questions[2].figures?.length === 1 && parsedFigures.questions[2].answer.includes('近代史'), '简答题同样保留题目配图和参考答案');
+check(parsedFigures.figureCount === 2, '解析结果统计题目配图数量');
+const noFigures = Parser.parseQuestionBank('选 择 题\n1．图片题（ ）\n[[题炼图片:1]]\n答案：B');
+check(noFigures.total === 0 && noFigures.skipped === 1, '没有读取到图片数据时不会生成残缺的图片题');
+
 console.log('');
 if (failures) {
   console.error(`共 ${failures} 项失败。`);

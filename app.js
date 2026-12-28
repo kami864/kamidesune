@@ -10,7 +10,7 @@
   const Extractor = globalThis.TilianExtractor;
   const QuestionParser = globalThis.TilianQuestionParser;
 
-  const APP_VERSION = '1.8.1';
+  const APP_VERSION = '1.8.2';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
@@ -113,6 +113,9 @@
 
   const MAX_GENERATE_QUESTIONS = 100;
   const MAX_IMPORT_QUESTIONS = QuestionParser?.MAX_QUESTIONS || 500;
+  const MAX_QUESTION_FIGURES = 4;
+  const MAX_FIGURE_DATA_URL_CHARS = 1500000;
+  const MAX_QUESTION_FIGURE_CHARS = 2800000;
   const AI_TOPIC_EXAMPLES = [
     'C 语言指针与数组',
     'TCP 三次握手与四次挥手',
@@ -121,6 +124,18 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.8.2',
+      date: '2026-12-29',
+      title: 'Word 题图与整图选项识别',
+      summary: '原题导入开始识别 Word 题目配图，整图选项的选择题也可以直接导入和作答；公式嵌入对象会给出提示。',
+      items: [
+        '上传 Word 文档时，内嵌的 JPG / PNG / GIF / WebP / BMP 图片会按原位置保留为当前题目的配图，并显示在答题页、结果页、错题本和题库详情中。',
+        '选择题的选项如果是一整张图片、没有可提取的文字选项，会识别为「整图题」：保留原始题图并生成图 A / 图 B / 图 C / 图 D 选项，底部答案串继续按字母判分。',
+        '题图和整图题会随题库保存和导出备份，刷新后仍可作答；图片的大小、数量和每题配图数有上限，超出会提示。',
+        '检测到 Word 公式 / 嵌入对象（如 Equation 3.0、KSEE3 的 WMF / EMF 预览）时会提示无法读取公式内容，避免把缺少公式的试卷误导入成残缺题库。',
+      ],
+    },
     {
       version: '1.8.1',
       date: '2026-12-29',
@@ -295,6 +310,10 @@
       .toLowerCase()
       .replace(/\s+/g, '')
       .replace(/[，。,.!?！？；;：:'"“”‘’（）()【】\[\]《》<>]/g, '');
+  }
+
+  function textWithoutImageMarkers(value) {
+    return String(value ?? '').replace(/\[\[题炼图片:\d+\]\]/g, ' ').replace(/[ \t]+/g, ' ');
   }
 
   function normalizeFillAnswer(value) {
@@ -492,6 +511,28 @@
 
   function renderStem(stem) {
     return esc(stem).replace(/_{2,}/g, '<span class="blank">　</span>');
+  }
+
+  function questionFiguresHtml(question) {
+    const figures = Array.isArray(question?.figures)
+      ? question.figures.filter(
+          (item) =>
+            typeof item === 'string' &&
+            item.length <= MAX_FIGURE_DATA_URL_CHARS &&
+            /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(item),
+        ).slice(0, MAX_QUESTION_FIGURES)
+      : [];
+    if (!figures.length) return '';
+    return `
+      <div class="question-figures">
+        ${figures
+          .map(
+            (source, index) =>
+              `<img class="question-figure" src="${esc(source)}" alt="题目配图${figures.length > 1 ? ` ${index + 1}` : ''}">`,
+          )
+          .join('')}
+      </div>
+    `;
   }
 
   function toDate(value) {
@@ -753,6 +794,29 @@
     return null;
   }
 
+  function sanitizeQuestionFigures(raw) {
+    if (!Array.isArray(raw?.figures)) return [];
+    const figures = [];
+    let totalChars = 0;
+    for (const item of raw.figures) {
+      if (typeof item !== 'string') continue;
+      const source = item.trim();
+      if (!/^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i.test(source)) continue;
+      if (source.length > MAX_FIGURE_DATA_URL_CHARS) continue;
+      if (totalChars + source.length > MAX_QUESTION_FIGURE_CHARS) break;
+      if (figures.includes(source)) continue;
+      figures.push(source);
+      totalChars += source.length;
+      if (figures.length >= MAX_QUESTION_FIGURES) break;
+    }
+    return figures;
+  }
+
+  function withQuestionFigures(question, figures) {
+    if (figures.length) question.figures = figures;
+    return question;
+  }
+
   function sanitizeQuestion(raw) {
     if (!raw || typeof raw !== 'object') return null;
     let type = normalizeTypeKey(raw.type);
@@ -779,6 +843,7 @@
     const stem = typeof raw.stem === 'string' ? raw.stem.trim() : '';
     if (!stem) return null;
     const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uid('q');
+    const figures = sanitizeQuestionFigures(raw);
     const explanation =
       Array.isArray(raw.explanation)
         ? raw.explanation.join(' ')
@@ -793,7 +858,7 @@
       if (options.length < 2) return null;
       const answer = parseAnswerIndex(raw.answer, options.length);
       if (answer < 0) return null;
-      return { id, type, stem, options, answer, explanation };
+      return withQuestionFigures({ id, type, stem, options, answer, explanation }, figures);
     }
     if (type === 'multi') {
       const options = Array.isArray(raw.options)
@@ -805,17 +870,17 @@
         options.length,
       );
       if (answer.length < 2 || answer.length >= options.length) return null;
-      return { id, type, stem, options, answer, explanation };
+      return withQuestionFigures({ id, type, stem, options, answer, explanation }, figures);
     }
     if (type === 'judge') {
       const answer = parseBooleanAnswer(raw.answer);
       if (answer === null) return null;
-      return { id, type, stem, answer, explanation };
+      return withQuestionFigures({ id, type, stem, answer, explanation }, figures);
     }
     if (type === 'essay') {
       const normalized = AI.normalizeQuestion({ ...raw, type: 'essay' }, ['essay']);
       if (!normalized) return null;
-      return {
+      return withQuestionFigures({
         id,
         type: 'essay',
         stem: normalized.stem || stem,
@@ -823,12 +888,12 @@
         keywords: normalized.keywords,
         maxScore: normalized.maxScore,
         explanation,
-      };
+      }, figures);
     }
     const rawAnswers = Array.isArray(raw.answer) ? raw.answer : raw.answer === undefined || raw.answer === null ? [] : [raw.answer];
     const answers = [...new Set(rawAnswers.map((item) => String(item ?? '').trim()).filter(Boolean))].slice(0, 8);
     if (!answers.length) return null;
-    return { id, type, stem, answer: answers, explanation };
+    return withQuestionFigures({ id, type, stem, answer: answers, explanation }, figures);
   }
 
   function sanitizeKnowledgeAnalysis(raw, fallbackCourse = '') {
@@ -2151,6 +2216,7 @@
         </summary>
         <div class="q-body">
           <div class="q-divider"></div>
+          ${questionFiguresHtml(question)}
           ${optionsStaticHtml(question, given, showGiven)}
           ${answerLineHtml(question, given, showGiven)}
           ${question.type === 'essay' ? essayRubricHtml(question, given, showGiven) : ''}
@@ -4751,7 +4817,7 @@
           course,
           subject: course,
           title: currentFileTitle(),
-          material: Extractor.condenseText(fileState.result.text, Extractor.AI_MATERIAL_MAX),
+        material: Extractor.condenseText(textWithoutImageMarkers(fileState.result.text), Extractor.AI_MATERIAL_MAX),
           config: analysisConfig(),
           proxy: runtime.proxy,
           signal: controller.signal,
@@ -4821,7 +4887,7 @@
         fileQuestionBank.classList.toggle('hidden', !isBankFile);
         if (isBankFile) {
           if (fileQuestionTotal) {
-            fileQuestionTotal.textContent = `共 ${parsed.total} 道题${parsed.skipped ? ` · 跳过 ${parsed.skipped} 道` : ''}`;
+            fileQuestionTotal.textContent = `共 ${parsed.total} 道题${parsed.figureCount ? ` · 题图 ${parsed.figureCount} 张` : ''}${parsed.skipped ? ` · 跳过 ${parsed.skipped} 道` : ''}`;
           }
           if (fileQuestionTypes) {
             fileQuestionTypes.innerHTML = TYPE_ORDER.filter((type) => (parsed.counts?.[type] || 0) > 0)
@@ -4834,14 +4900,14 @@
           if (fileQuestionNote) {
             const parsedWarnings = Array.isArray(parsed.warnings) ? parsed.warnings : [];
             fileQuestionNote.textContent = `已按识别结果填好下方的各题型数量，并默认选择「原题导入」。可直接导入，也可以修改各题型数量；原题导入按原顺序选取，不调用 AI，不会改写题目。${
-              parsedWarnings.length ? ` ${parsedWarnings.slice(0, 2).join(' ')}` : ''
-            }`;
+              parsed.figureCount ? ` 已识别并保留 ${parsed.figureCount} 张题目配图。` : ''
+            }${parsedWarnings.length ? ` ${parsedWarnings.slice(0, 2).join(' ')}` : ''}`;
           }
         }
       }
       filePreview?.classList.remove('hidden');
       if (filePreviewText) {
-        const preview = result.text.slice(0, 1600);
+        const preview = result.text.replace(/\[\[题炼图片:\d+\]\]/g, '[图片]').slice(0, 1600);
         filePreviewText.textContent = (preview + (result.text.length > 1600 ? '\n\n……（预览仅展示开头部分）' : '')).trim();
       }
       if (fileWarning) {
@@ -4887,13 +4953,13 @@
         if (requestId !== fileRequestId || !form.isConnected) return;
         const detected = Extractor.recognizeCourse({
           fileName: file.name,
-          text: result.text,
+          text: textWithoutImageMarkers(result.text),
           metadata: result.metadata,
           metadataText: result.metadataText,
         });
         const parsed = QuestionParser
-          ? QuestionParser.parseQuestionBank(result.text)
-          : { recognized: false, total: 0, counts: zeroTypeCounts(), questions: [], warnings: [], skipped: 0, truncated: false };
+          ? QuestionParser.parseQuestionBank(result.text, { images: result.images || [] })
+          : { recognized: false, total: 0, counts: zeroTypeCounts(), questions: [], warnings: [], skipped: 0, truncated: false, figureCount: 0 };
         cancelCourseAnalysis();
         fileState = { file, result, detected, parsed, knowledgeAnalysis: null };
         if (parsed.recognized) {
@@ -5128,7 +5194,7 @@
             showGenError('还没有添加课程文件', '点击文件区域选择课程文件，或把文件拖进来。系统会先识别课程，再生成题目。');
             return;
           }
-          materialText = Extractor.condenseText(fileState.result.text, Extractor.LOCAL_MATERIAL_MAX);
+          materialText = Extractor.condenseText(textWithoutImageMarkers(fileState.result.text), Extractor.LOCAL_MATERIAL_MAX);
         } else {
           materialText = materialInput.value.trim();
           if (!materialText) {
@@ -5184,7 +5250,7 @@
           showGenError('还没有添加课程文件', '点击文件区域选择课程文件，或把文件拖进来。系统会先识别课程，再生成题目。');
           return;
         }
-        materialText = Extractor.condenseText(fileState.result.text, Extractor.AI_MATERIAL_MAX);
+        materialText = Extractor.condenseText(textWithoutImageMarkers(fileState.result.text), Extractor.AI_MATERIAL_MAX);
         fileName = fileState.file.name;
         courseHint = currentFileCourse();
       } else {
@@ -6524,6 +6590,7 @@
               <span class="quiz-index-text">第 ${quiz.index + 1} / ${total} 题</span>
             </div>
             <h2 class="quiz-stem">${renderStem(question.stem)}</h2>
+            ${questionFiguresHtml(question)}
             ${answerArea}
             ${quizFeedbackHtml(question, result)}
             <div class="quiz-actions">

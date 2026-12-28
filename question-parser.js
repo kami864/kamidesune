@@ -15,6 +15,7 @@
     essay: '大题',
   };
   const MAX_QUESTIONS = 500;
+  const MAX_QUESTION_FIGURES = 4;
   const MAX_WARNINGS = 12;
 
   function emptyCounts() {
@@ -191,6 +192,19 @@
       return { number: Number(match[1]), content, style: pattern.style };
     }
     return null;
+  }
+
+  function extractImageMarkers(line) {
+    const source = String(line || '');
+    if (!source.includes('[[题炼图片:')) return { text: source, ids: [] };
+    const ids = [];
+    const markerRe = /\[\[题炼图片:(\d+)\]\]/g;
+    const text = source.replace(markerRe, (_, id) => {
+      ids.push(Number(id));
+      return ' ';
+    });
+    if (!ids.length) return { text: source, ids: [] };
+    return { text: cleanLine(text), ids: [...new Set(ids)] };
   }
 
   // ------------------------------------------------------------
@@ -541,9 +555,19 @@
     if (!answerText) return { error: '缺少答案' };
     const explanation = current.explanationLines.join(' ').trim();
     const scoringText = current.scoringLines.join(' ').trim();
-    const options = current.options.map(cleanLine).filter(Boolean);
+    let options = current.options.map(cleanLine).filter(Boolean);
+    const figures = (current.figures || [])
+      .map((item) => (typeof item === 'string' ? item : item?.dataUrl))
+      .filter((item) => typeof item === 'string' && item.startsWith('data:image/'))
+      .slice(0, MAX_QUESTION_FIGURES);
     const embeddedHint = current.embeddedHint || embeddedTypeHint(stem);
     const hint = embeddedHint || sectionType || '';
+    if (!options.length && figures.length && ['choice', 'single', 'multi'].includes(hint)) {
+      const figureLetters = parseChoiceLetters(answerText, 6);
+      const highestIndex = figureLetters.reduce((max, letter) => Math.max(max, letter.charCodeAt(0) - 65), 3);
+      const optionCount = Math.min(6, Math.max(4, highestIndex + 1));
+      options = Array.from({ length: optionCount }, (_, index) => `图 ${String.fromCharCode(65 + index)}`);
+    }
     const choiceLetters = parseChoiceLetters(answerText, Math.min(options.length, 6));
     const scoreHint = parseQuestionScore(stem) || sectionScore || parseQuestionScore(scoringText) || parseQuestionScore(answerText);
 
@@ -617,6 +641,7 @@
         maxScore,
         explanation: explanation || (scoringText ? `评分参考：${truncate(scoringText, 500)}` : '暂无解析。'),
       };
+      if (figures.length) question.figures = figures;
       return { question, scoringWarning };
     }
 
@@ -627,13 +652,14 @@
       explanation: explanation || '暂无解析。',
     };
     if (type === 'single' || type === 'multi') question.options = options.slice(0, 6);
+    if (figures.length) question.figures = figures;
     return { question, scoringWarning: '' };
   }
 
   // ------------------------------------------------------------
   // 主解析流程
   // ------------------------------------------------------------
-  function parseQuestionBank(input) {
+  function parseQuestionBank(input, options = {}) {
     const source = normalizeSource(input);
     const counts = emptyCounts();
     const questions = [];
@@ -642,8 +668,25 @@
       if (warnings.length < MAX_WARNINGS) warnings.push(message);
     };
     if (!source.trim()) {
-      return { recognized: false, total: 0, counts, questions, warnings, skipped: 0, truncated: false };
+      return { recognized: false, total: 0, counts, questions, warnings, skipped: 0, truncated: false, figureCount: 0 };
     }
+    const imageRegistry = new Map();
+    for (const image of Array.isArray(options.images) ? options.images : []) {
+      const id = Number(image?.id);
+      if (Number.isInteger(id) && typeof image?.dataUrl === 'string' && image.dataUrl.startsWith('data:image/')) {
+        imageRegistry.set(id, image);
+      }
+    }
+    const attachImages = (target, imageIds) => {
+      if (!target || !Array.isArray(imageIds) || !imageIds.length) return;
+      target.figures = Array.isArray(target.figures) ? target.figures : [];
+      for (const id of imageIds) {
+        if (target.figures.length >= MAX_QUESTION_FIGURES) break;
+        if (target.figures.some((item) => item.id === id)) continue;
+        const image = imageRegistry.get(id);
+        if (image) target.figures.push({ id, dataUrl: image.dataUrl });
+      }
+    };
 
     const lines = source.split('\n');
     let current = null;
@@ -755,12 +798,12 @@
     };
 
     for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index];
-      if (!line) continue;
+      const rawLine = lines[index];
+      if (!rawLine) continue;
 
       // 正在解析「答案：」下面的编号答案区。
       if (answerBlock) {
-        const nextSection = detectSectionLine(line);
+        const nextSection = detectSectionLine(rawLine);
         if (nextSection) {
           finishAnswerBlock();
           commitSection();
@@ -769,13 +812,21 @@
           lastNumber = 0;
           continue;
         }
-        const entry = parseAnswerEntryStart(line);
+        const entry = parseAnswerEntryStart(rawLine);
         if (entry) {
           finishAnswerEntry();
           answerBlock.current = { number: entry.number, lines: entry.content ? [entry.content] : [] };
           continue;
         }
-        if (answerBlock.current) answerBlock.current.lines.push(line);
+        if (answerBlock.current) answerBlock.current.lines.push(rawLine);
+        continue;
+      }
+
+      const imageExtraction = extractImageMarkers(rawLine);
+      const line = imageExtraction.text;
+      const imageIds = imageExtraction.ids;
+      if (!line) {
+        attachImages(current, imageIds);
         continue;
       }
 
@@ -817,10 +868,12 @@
         const essayContext = current && (current.sectionType === 'essay' || current.embeddedHint === 'essay');
         // 简答题中的「（1）（2）」是题目小问，不是新的题目。
         if (essayContext && start.style !== 'plain') {
+          attachImages(current, imageIds);
           appendToCurrent(line);
           continue;
         }
         if (!canStartNew(start, line)) {
+          attachImages(current, imageIds);
           appendToCurrent(line);
           continue;
         }
@@ -833,17 +886,20 @@
           answerLines: [],
           explanationLines: [],
           scoringLines: [],
+          figures: [],
           state: options.length ? 'options' : 'stem',
           reference: false,
           embeddedHint: embeddedTypeHint(stem),
           sectionType,
           sectionScore,
         };
+        attachImages(current, imageIds);
         lastNumber = start.number;
         continue;
       }
 
       if (!current) continue;
+      attachImages(current, imageIds);
 
       const marker = parseMarkerLine(line);
       if (marker) {
@@ -886,6 +942,7 @@
       warnings,
       skipped,
       truncated,
+      figureCount: questions.reduce((sum, question) => sum + (question.figures?.length || 0), 0),
     };
   }
 
