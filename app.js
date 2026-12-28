@@ -1,0 +1,4600 @@
+/*
+ * 题炼 · 前端主程序
+ * 原生 JavaScript，无构建步骤。数据保存在浏览器 localStorage。
+ */
+(function () {
+  'use strict';
+
+  const { generateFromLocalMaterial, shuffle: shuffleList } = globalThis.TilianGenerator;
+  const AI = globalThis.TilianAI;
+  const Extractor = globalThis.TilianExtractor;
+
+  const APP_VERSION = '1.2.0';
+  const DATA_KEY = 'tilian.data.v1';
+  const SETTINGS_KEY = 'tilian.settings.v1';
+  const TYPE_ORDER = ['single', 'judge', 'fill'];
+  const MODE_LABELS = { practice: '练习模式', exam: '考试模式' };
+  const NAV_TITLES = {
+    home: '学习台',
+    banks: '我的题库',
+    new: '新建题库',
+    bank: '题库详情',
+    wrong: '错题本',
+    stats: '数据统计',
+    settings: 'AI 设置',
+  };
+
+  const TYPE_META = {
+    single: { label: '单选题', short: '单选', mark: '单', desc: '四个选项中选一个', barClass: '' },
+    judge: { label: '判断题', short: '判断', mark: '判', desc: '判断说法对或错', barClass: 'judge' },
+    fill: { label: '填空题', short: '填空', mark: '填', desc: '自己填写关键词', barClass: 'fill' },
+  };
+
+  const KIND_META = {
+    ai: { label: 'AI 生成', icon: 'sparkles' },
+    local: { label: '资料生成', icon: 'layers' },
+    demo: { label: '示例题库', icon: 'book' },
+    import: { label: '导入题库', icon: 'upload' },
+  };
+
+  const DIFFICULTY_META = {
+    easy: { label: '简单', hint: '概念记忆与直接应用' },
+    medium: { label: '中等', hint: '理解辨析与简单综合' },
+    hard: { label: '困难', hint: '综合应用与推理' },
+  };
+
+  const PROVIDERS = {
+    deepseek: {
+      label: 'DeepSeek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+      needsKey: true,
+      keyHint: '在 DeepSeek 开放平台创建 API Key。',
+      keyUrl: 'https://platform.deepseek.com/api_keys',
+    },
+    openai: {
+      label: 'OpenAI',
+      baseUrl: 'https://api.openai.com/v1',
+      model: 'gpt-4o-mini',
+      needsKey: true,
+      keyHint: '在 OpenAI 平台创建 API Key。',
+      keyUrl: 'https://platform.openai.com/api-keys',
+    },
+    qwen: {
+      label: '通义千问',
+      baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-plus',
+      needsKey: true,
+      keyHint: '在阿里云百炼控制台创建 API Key。',
+      keyUrl: 'https://bailian.console.aliyun.com/',
+    },
+    siliconflow: {
+      label: '硅基流动',
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      model: 'deepseek-ai/DeepSeek-V3',
+      needsKey: true,
+      keyHint: '在硅基流动控制台的账户设置中创建 API Key。',
+      keyUrl: 'https://cloud.siliconflow.cn/account/ak',
+    },
+    ollama: {
+      label: 'Ollama（本地模型）',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      model: 'qwen2.5:7b',
+      needsKey: false,
+      keyHint: '无需 API Key。请先在本机安装并启动 Ollama，并提前拉取所用模型。',
+    },
+    custom: {
+      label: '自定义（OpenAI 兼容）',
+      baseUrl: '',
+      model: '',
+      needsKey: false,
+      keyHint: '填写任意兼容 OpenAI Chat Completions 协议的服务地址；如果该服务不校验密钥，可以留空。',
+    },
+  };
+
+  const AI_COUNT_OPTIONS = [5, 10, 15, 20, 50, 100];
+  const AI_TOPIC_EXAMPLES = [
+    'C 语言指针与数组',
+    'TCP 三次握手与四次挥手',
+    '高中化学 氧化还原反应',
+    '英语语法 虚拟语气',
+  ];
+
+  const SAMPLE_MATERIALS = {
+    tcp: `TCP（传输控制协议）是一种面向连接的、可靠的传输层协议。TCP 在通信前通过三次握手建立连接，通信结束后通过四次挥手释放连接。TCP 提供流量控制和拥塞控制机制，能够避免发送方压垮接收方或网络。UDP（用户数据报协议）是一种无连接的传输层协议，它不保证数据可靠到达，但开销小、传输速度快。TCP 适用于对可靠性要求较高的场景，例如文件传输和网页浏览；UDP 适用于实时性要求较高的场景，例如视频会议和在线游戏。`,
+    photosynthesis: `光合作用是指绿色植物利用光能，把二氧化碳和水转化成储存能量的有机物，并释放氧气的过程。光合作用主要发生在叶绿体中，叶绿体里的叶绿素能够吸收光能。光反应阶段需要光，产生 ATP 和 NADPH；暗反应阶段不直接需要光，利用 ATP 和 NADPH 将二氧化碳固定并还原成糖类。光合作用把光能转化为化学能，是地球上绝大多数生物能量和有机物的来源。`,
+  };
+
+  const SAMPLE_MATERIAL_TITLES = {
+    tcp: '传输层协议 · 示例资料',
+    photosynthesis: '光合作用 · 示例资料',
+  };
+
+  const SCORE_RING_RADIUS = 68;
+  const SCORE_RING_CIRCUMFERENCE = 2 * Math.PI * SCORE_RING_RADIUS;
+
+  let state = { version: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), banks: [], attempts: [] };
+  let settings = defaultSettings();
+  const runtime = { proxy: false, fileMode: location.protocol === 'file:', checked: false };
+  const ui = {
+    route: { name: 'home' },
+    genAbort: null,
+    genTimer: null,
+    genProgressText: '',
+    fileExtractTimer: null,
+    generating: false,
+    confirmAction: null,
+    quiz: null,
+  };
+
+  // ============================================================
+  // 基础工具
+  // ============================================================
+  function $(selector, root = document) {
+    return root.querySelector(selector);
+  }
+
+  function $$(selector, root = document) {
+    return Array.from(root.querySelectorAll(selector));
+  }
+
+  function esc(value) {
+    return String(value ?? '').replace(/[&<>"']/g, (char) => {
+      switch (char) {
+        case '&': return '&amp;';
+        case '<': return '&lt;';
+        case '>': return '&gt;';
+        case '"': return '&quot;';
+        default: return '&#39;';
+      }
+    });
+  }
+
+  function uid(prefix) {
+    try {
+      if (globalThis.crypto?.randomUUID) return `${prefix}_${globalThis.crypto.randomUUID()}`;
+    } catch {
+      // ignore
+    }
+    return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+  }
+
+  function icon(name, extraClass = '') {
+    return `<svg class="icon${extraClass ? ` ${extraClass}` : ''}" aria-hidden="true"><use href="#ico-${name}"></use></svg>`;
+  }
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value));
+  }
+
+  function pad2(value) {
+    return String(value).padStart(2, '0');
+  }
+
+  function truncate(value, max) {
+    const text = String(value ?? '');
+    return text.length > max ? `${text.slice(0, max)}…` : text;
+  }
+
+  function normalizeForCompare(value) {
+    return String(value ?? '')
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/\s+/g, '')
+      .replace(/[，。,.!?！？；;：:'"“”‘’（）()【】\[\]《》<>]/g, '');
+  }
+
+  function normalizeFillAnswer(value) {
+    return String(value ?? '')
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/\s+/g, '')
+      .replace(/[，。,.!?！？；;：:'"“”‘’（）()【】\[\]《》<>]/g, '');
+  }
+
+  function isAnswerProvided(value) {
+    if (value === null || value === undefined) return false;
+    if (typeof value === 'string') return value.trim().length > 0;
+    return true;
+  }
+
+  function isGivenCorrect(question, given) {
+    if (!isAnswerProvided(given)) return false;
+    if (question.type === 'single') return Number(given) === Number(question.answer) && Number.isInteger(Number(given));
+    if (question.type === 'judge') return Boolean(given) === Boolean(question.answer);
+    if (question.type === 'fill') {
+      const target = normalizeFillAnswer(given);
+      if (!target) return false;
+      const accepted = (Array.isArray(question.answer) ? question.answer : [question.answer]).map(normalizeFillAnswer);
+      if (accepted.includes(target)) return true;
+      const targetNumber = Number(target);
+      if (!Number.isNaN(targetNumber)) {
+        for (const item of accepted) {
+          const n = Number(item);
+          if (!Number.isNaN(n) && n === targetNumber) return true;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function getDisplayOptions(question) {
+    if (question.type === 'single') return Array.isArray(question.options) ? question.options : [];
+    if (question.type === 'judge') return ['正确', '错误'];
+    return [];
+  }
+
+  function getCorrectIndex(question) {
+    if (question.type === 'single') return Number(question.answer);
+    if (question.type === 'judge') return question.answer ? 0 : 1;
+    return -1;
+  }
+
+  function optionLetter(index) {
+    return String.fromCharCode(65 + index);
+  }
+
+  function correctAnswerDisplay(question) {
+    if (question.type === 'fill') {
+      const answers = Array.isArray(question.answer) ? question.answer : [question.answer];
+      return answers.filter(Boolean).join(' / ') || '—';
+    }
+    const options = getDisplayOptions(question);
+    const index = getCorrectIndex(question);
+    if (index < 0 || !options[index]) return '—';
+    return `${optionLetter(index)}. ${options[index]}`;
+  }
+
+  function givenAnswerDisplay(question, given) {
+    if (!isAnswerProvided(given)) return '未作答';
+    if (question.type === 'fill') return String(given).trim();
+    const options = getDisplayOptions(question);
+    let index = -1;
+    if (question.type === 'judge') index = given === true ? 0 : given === false ? 1 : -1;
+    if (question.type === 'single') index = Number.isInteger(Number(given)) ? Number(given) : -1;
+    if (index >= 0 && options[index]) return `${optionLetter(index)}. ${options[index]}`;
+    return String(given);
+  }
+
+  function questionTypeBadge(type) {
+    const meta = TYPE_META[type] || TYPE_META.fill;
+    const className = TYPE_META[type] ? type : 'fill';
+    return `<span class="q-type-pill q-type-${className}">${meta.label}</span>`;
+  }
+
+  function renderStem(stem) {
+    return esc(stem).replace(/_{2,}/g, '<span class="blank">　</span>');
+  }
+
+  function toDate(value) {
+    if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+    if (value === null || value === undefined || value === '') return null;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+
+  function validIso(value) {
+    const date = toDate(value);
+    return date ? date.toISOString() : null;
+  }
+
+  function localDayKey(value) {
+    const date = value instanceof Date ? value : toDate(value);
+    if (!date) return '';
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  }
+
+  const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+  function formatDate(value) {
+    const date = toDate(value);
+    if (!date) return '—';
+    const now = new Date();
+    if (date.getFullYear() === now.getFullYear()) return `${date.getMonth() + 1}月${date.getDate()}日`;
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+  }
+
+  function formatDateTime(value) {
+    const date = toDate(value);
+    if (!date) return '—';
+    const now = new Date();
+    const todayKey = localDayKey(now);
+    const key = localDayKey(date);
+    const time = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+    if (key === todayKey) return `今天 ${time}`;
+    const yesterday = new Date(now);
+    yesterday.setDate(now.getDate() - 1);
+    if (key === localDayKey(yesterday)) return `昨天 ${time}`;
+    if (date.getFullYear() === now.getFullYear()) return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
+  }
+
+  function formatClock(totalSeconds) {
+    const seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const remain = seconds % 60;
+    if (hours > 0) return `${hours}:${pad2(minutes)}:${pad2(remain)}`;
+    return `${pad2(minutes)}:${pad2(remain)}`;
+  }
+
+  function formatDurationText(totalSeconds) {
+    const seconds = Math.max(0, Math.round(Number(totalSeconds) || 0));
+    if (seconds < 60) return `${seconds} 秒`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+    return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分`;
+  }
+
+  function durationParts(totalSeconds) {
+    const seconds = Math.max(0, Math.round(Number(totalSeconds) || 0));
+    if (seconds < 60) return { value: String(seconds), unit: '秒' };
+    if (seconds < 3600) return { value: String(Math.round(seconds / 60)), unit: '分钟' };
+    return { value: (seconds / 3600).toFixed(1).replace(/\.0$/, ''), unit: '小时' };
+  }
+
+  function formatPercent(rate) {
+    if (rate === null || rate === undefined || Number.isNaN(Number(rate))) return '—';
+    return `${Math.round(Number(rate) * 100)}%`;
+  }
+
+  function todayLabel() {
+    const now = new Date();
+    return `${now.getMonth() + 1} 月 ${now.getDate()} 日 · ${WEEKDAYS[now.getDay()]}`;
+  }
+
+  function greetingText() {
+    const hour = new Date().getHours();
+    if (hour < 6) return '夜深了';
+    if (hour < 11) return '上午好';
+    if (hour < 14) return '中午好';
+    if (hour < 18) return '下午好';
+    return '晚上好';
+  }
+
+  function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  // ============================================================
+  // 设置
+  // ============================================================
+  function defaultSettings() {
+    const provider = 'deepseek';
+    return {
+      provider,
+      baseUrl: PROVIDERS[provider].baseUrl,
+      model: PROVIDERS[provider].model,
+      apiKey: '',
+    };
+  }
+
+  function normalizeSettings(raw) {
+    const base = defaultSettings();
+    if (!raw || typeof raw !== 'object') return base;
+    const provider = Object.prototype.hasOwnProperty.call(PROVIDERS, raw.provider) ? raw.provider : base.provider;
+    const defaults = PROVIDERS[provider] || PROVIDERS.custom;
+    return {
+      provider,
+      baseUrl: typeof raw.baseUrl === 'string' && raw.baseUrl.trim() ? raw.baseUrl.trim() : defaults.baseUrl,
+      model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim() : defaults.model,
+      apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
+    };
+  }
+
+  function loadSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (!raw) return defaultSettings();
+      return normalizeSettings(JSON.parse(raw));
+    } catch {
+      return defaultSettings();
+    }
+  }
+
+  function persistSettings() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+      return true;
+    } catch {
+      toast('设置保存失败：浏览器可能禁用了本地存储。', 'error', 5000);
+      return false;
+    }
+  }
+
+  function providerConfig(providerKey) {
+    return PROVIDERS[providerKey] || PROVIDERS.custom;
+  }
+
+  function getAiStatus(candidate = settings) {
+    const provider = providerConfig(candidate.provider);
+    const hasBase = /^https?:\/\//i.test(String(candidate.baseUrl || '').trim());
+    const hasModel = Boolean(String(candidate.model || '').trim());
+    const hasKey = !provider.needsKey || Boolean(String(candidate.apiKey || '').trim());
+    const ready = hasBase && hasModel && hasKey;
+
+    let text = '';
+    if (!hasBase) text = `还没有填写有效的 Base URL。请到「AI 设置」中配置 ${provider.label} 的接口地址。`;
+    else if (!hasModel) text = '还没有填写模型名称。请到「AI 设置」中填写要使用的模型。';
+    else if (!hasKey) text = `${provider.label} 需要 API Key，配置后就可以根据题目或主题自动出题。`;
+    else text = `已就绪：${provider.label} · ${candidate.model}`;
+
+    return {
+      ready,
+      tone: ready ? 'ready' : 'warn',
+      text,
+      provider,
+      modeWarning:
+        ready && runtime.fileMode
+          ? '当前为文件直连模式；如果模型服务不允许跨域，请改用「启动题炼.bat」运行。'
+          : ready && !runtime.proxy && !runtime.checked
+            ? '正在检测本地服务…'
+            : ready && !runtime.proxy
+              ? '当前页面为浏览器直连（GitHub Pages 等静态版或本地服务未运行）。AI 请求会直接从浏览器发出；若服务商不允许跨域，请改用题炼本地完整版。'
+              : '',
+    };
+  }
+
+  function providerKeyHintHtml(providerKey) {
+    const provider = providerConfig(providerKey);
+    const link = provider.keyUrl
+      ? ` <a href="${esc(provider.keyUrl)}" target="_blank" rel="noopener noreferrer">获取 API Key ${icon('external')}</a>`
+      : '';
+    return `${esc(provider.keyHint || '')}${link}`;
+  }
+
+  // ============================================================
+  // 数据校验、读写
+  // ============================================================
+  function normalizeTypeKey(value) {
+    const type = String(value || '').trim().toLowerCase();
+    if (!type) return '';
+    if (type.includes('单选') || type === 'single') return 'single';
+    if (type.includes('判断') || type === 'judge') return 'judge';
+    if (type.includes('填空') || type === 'fill') return 'fill';
+    return '';
+  }
+
+  function parseAnswerIndex(value, length) {
+    if (Number.isInteger(value) && value >= 0 && value < length) return value;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (/^[A-Fa-f]$/.test(trimmed)) {
+        const index = trimmed.toUpperCase().charCodeAt(0) - 65;
+        return index < length ? index : -1;
+      }
+      if (/^\d+$/.test(trimmed)) {
+        const index = Number(trimmed);
+        return index < length ? index : -1;
+      }
+    }
+    return -1;
+  }
+
+  function parseBooleanAnswer(value) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value === 'number') {
+      if (value === 1) return true;
+      if (value === 0) return false;
+    }
+    const text = String(value ?? '').trim().toLowerCase();
+    if (['true', '1', '对', '正确', '是'].includes(text)) return true;
+    if (['false', '0', '错', '错误', '否'].includes(text)) return false;
+    return null;
+  }
+
+  function sanitizeQuestion(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    let type = normalizeTypeKey(raw.type);
+    if (!type) {
+      if (Array.isArray(raw.options)) type = 'single';
+      else if (typeof raw.answer === 'boolean') type = 'judge';
+      else type = 'fill';
+    }
+    const stem = typeof raw.stem === 'string' ? raw.stem.trim() : '';
+    if (!stem) return null;
+    const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uid('q');
+    const explanation =
+      Array.isArray(raw.explanation)
+        ? raw.explanation.join(' ')
+        : typeof raw.explanation === 'string' && raw.explanation.trim()
+          ? raw.explanation.trim()
+          : '暂无解析。';
+
+    if (type === 'single') {
+      const options = Array.isArray(raw.options)
+        ? raw.options.map((item) => String(item ?? '').trim()).filter(Boolean).slice(0, 6)
+        : [];
+      if (options.length < 2) return null;
+      const answer = parseAnswerIndex(raw.answer, options.length);
+      if (answer < 0) return null;
+      return { id, type, stem, options, answer, explanation };
+    }
+    if (type === 'judge') {
+      const answer = parseBooleanAnswer(raw.answer);
+      if (answer === null) return null;
+      return { id, type, stem, answer, explanation };
+    }
+    const rawAnswers = Array.isArray(raw.answer) ? raw.answer : raw.answer === undefined || raw.answer === null ? [] : [raw.answer];
+    const answers = [...new Set(rawAnswers.map((item) => String(item ?? '').trim()).filter(Boolean))].slice(0, 8);
+    if (!answers.length) return null;
+    return { id, type, stem, answer: answers, explanation };
+  }
+
+  function sanitizeBank(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const title = typeof raw.title === 'string' ? raw.title.trim().slice(0, 100) : '';
+    if (!title) return null;
+    const kind = Object.prototype.hasOwnProperty.call(KIND_META, raw.kind) ? raw.kind : 'import';
+    const rawQuestions = Array.isArray(raw.questions) ? raw.questions : [];
+    const questions = [];
+    const usedQuestionIds = new Set();
+    for (const item of rawQuestions) {
+      const question = sanitizeQuestion(item);
+      if (!question) continue;
+      if (usedQuestionIds.has(question.id)) question.id = uid('q');
+      usedQuestionIds.add(question.id);
+      questions.push(question);
+    }
+    if (!questions.length) return null;
+    const now = new Date().toISOString();
+    return {
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uid('bank'),
+      title,
+      subject: typeof raw.subject === 'string' && raw.subject.trim() ? raw.subject.trim().slice(0, 60) : KIND_META[kind].label,
+      description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 300) : '',
+      kind,
+      createdAt: validIso(raw.createdAt) || now,
+      updatedAt: validIso(raw.updatedAt) || validIso(raw.createdAt) || now,
+      questions,
+    };
+  }
+
+  function sanitizeAttempt(raw, bankMap) {
+    if (!raw || typeof raw !== 'object') return null;
+    const bank = bankMap.get(raw.bankId);
+    if (!bank) return null;
+    const questionMap = new Map(bank.questions.map((question) => [question.id, question]));
+    if (!Array.isArray(raw.answers) || !raw.answers.length) return null;
+
+    const answers = [];
+    const used = new Set();
+    for (const item of raw.answers) {
+      if (!item || typeof item !== 'object') continue;
+      const question = questionMap.get(item.questionId);
+      if (!question || used.has(item.questionId)) continue;
+      used.add(item.questionId);
+
+      let given = item.given ?? null;
+      if (question.type === 'fill') {
+        given = typeof given === 'string' ? given.trim() : null;
+      } else if (question.type === 'judge') {
+        given = typeof given === 'boolean' ? given : null;
+      } else if (question.type === 'single') {
+        const index = Number(given);
+        given = Number.isInteger(index) && index >= 0 && index < question.options.length ? index : null;
+      }
+      answers.push({
+        questionId: question.id,
+        given,
+        isCorrect: isGivenCorrect(question, given),
+      });
+    }
+    if (!answers.length) return null;
+
+    const correct = answers.filter((answer) => answer.isCorrect).length;
+    const startedAt = validIso(raw.startedAt) || validIso(raw.finishedAt) || new Date().toISOString();
+    const finishedAt = validIso(raw.finishedAt) || startedAt;
+    return {
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uid('attempt'),
+      bankId: bank.id,
+      mode: raw.mode === 'exam' ? 'exam' : 'practice',
+      questionIds: answers.map((answer) => answer.questionId),
+      answers,
+      total: answers.length,
+      correct,
+      durationSec: Math.max(0, Number(raw.durationSec) || 0),
+      startedAt,
+      finishedAt,
+    };
+  }
+
+  function sanitizeData(raw) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.banks) || !Array.isArray(raw.attempts)) {
+      throw new Error('数据格式不正确，缺少题库或答题记录。');
+    }
+    const banks = [];
+    const usedBankIds = new Set();
+    for (const item of raw.banks) {
+      const bank = sanitizeBank(item);
+      if (!bank) continue;
+      if (usedBankIds.has(bank.id)) bank.id = uid('bank');
+      usedBankIds.add(bank.id);
+      banks.push(bank);
+    }
+    if (raw.banks.length && !banks.length) {
+      throw new Error('备份中没有可以读取的题库。');
+    }
+    const bankMap = new Map(banks.map((bank) => [bank.id, bank]));
+    const attempts = [];
+    for (const item of raw.attempts) {
+      const attempt = sanitizeAttempt(item, bankMap);
+      if (attempt) attempts.push(attempt);
+    }
+    return {
+      version: 1,
+      createdAt: validIso(raw.createdAt) || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      banks,
+      attempts,
+    };
+  }
+
+  function createDemoBank() {
+    const now = new Date().toISOString();
+    const q = (id, type, stem, answer, explanation, options) => {
+      const question = { id, type, stem, answer, explanation };
+      if (options) question.options = options;
+      return question;
+    };
+    return {
+      id: 'demo-c-basics-v1',
+      title: 'C 语言基础 · 示例题库',
+      subject: '计算机 · C 语言',
+      description: '10 道 C 语言入门题，覆盖变量、运算符、指针与基础语法，可以直接用来体验题库、刷题和错题统计。',
+      kind: 'demo',
+      createdAt: now,
+      updatedAt: now,
+      questions: [
+        q(
+          'demo-c-01',
+          'single',
+          '以下关于 C 语言变量的说法，正确的是？',
+          0,
+          '变量必须先声明后使用；标识符不能以数字开头；同一作用域内不能重复定义同名变量；未初始化的局部变量值是不确定的。',
+          ['变量必须先声明后使用', '变量名可以以数字开头', '同一作用域内可以重复定义同名变量', '未初始化的局部变量会自动变为 0'],
+        ),
+        q('demo-c-02', 'judge', 'sizeof 是 C 语言的运算符，而不是函数。', true, 'sizeof 在编译时求值（变长数组除外），用于计算类型或对象占用的字节数，是 C 语言的运算符。'),
+        q('demo-c-03', 'fill', '若 a 和 b 都是 int 类型，则表达式 7 / 2 的值是 ____。', ['3'], '两个整数相除，结果仍为整数，小数部分被截断，因此 7 / 2 的结果是 3。'),
+        q(
+          'demo-c-04',
+          'single',
+          '以下哪个是合法的 C 语言标识符？',
+          0,
+          '标识符只能由字母、数字和下划线组成，且不能以数字开头，也不能是关键字。因此 _total 合法。',
+          ['_total', '2ndValue', 'int', 'a-b'],
+        ),
+        q('demo-c-05', 'judge', 'break 语句既可以用于循环语句，也可以用于 switch 语句。', true, '在循环中 break 用于提前结束循环，在 switch 中用于跳出当前分支。'),
+        q('demo-c-06', 'fill', '字符串 "hello" 在内存中占 ____ 个字节（包含结尾的 \'\\0\'）。', ['6'], '五个可见字符加上结尾的空字符 \'\\0\'，共占 6 个字节。'),
+        q(
+          'demo-c-07',
+          'single',
+          '在 C 语言中，指针变量存储的是____。',
+          1,
+          '指针变量保存的是一个内存地址，也就是它所指向对象的位置。',
+          ['变量的值', '变量的地址', '变量的类型', '变量的名称'],
+        ),
+        q('demo-c-08', 'judge', '若 int a = 5;，执行 int b = a++; 后，b 的值为 5，a 的值为 6。', true, 'a++ 是后置自增：先把 a 的当前值 5 赋给 b，再让 a 自增为 6。'),
+        q('demo-c-09', 'fill', '语句 for (int i = 0; i < 3; i++) 的循环体执行 ____ 次。', ['3'], 'i 依次取 0、1、2，共执行 3 次循环体；当 i 等于 3 时条件不成立，循环结束。'),
+        q(
+          'demo-c-10',
+          'single',
+          '使用 printf 函数时，通常需要包含哪个头文件？',
+          0,
+          'printf 声明在 stdio.h 中。stdlib.h 主要提供通用工具函数，string.h 提供字符串函数，math.h 提供数学函数。',
+          ['stdio.h', 'stdlib.h', 'string.h', 'math.h'],
+        ),
+      ],
+    };
+  }
+
+  function makeInitialState() {
+    return {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      banks: [createDemoBank()],
+      attempts: [],
+    };
+  }
+
+  function loadState() {
+    let raw = null;
+    try {
+      raw = localStorage.getItem(DATA_KEY);
+    } catch {
+      return {
+        state: makeInitialState(),
+        fresh: true,
+        warning: '浏览器禁用了本地存储，本次使用期间可以正常刷题，但关闭页面后数据可能无法保留。',
+      };
+    }
+    if (!raw) return { state: makeInitialState(), fresh: true };
+    try {
+      const parsed = JSON.parse(raw);
+      return { state: sanitizeData(parsed) };
+    } catch {
+      try {
+        localStorage.setItem(`${DATA_KEY}.corrupt.${Date.now()}`, raw.slice(0, 50000));
+      } catch {
+        // ignore
+      }
+      return {
+        state: makeInitialState(),
+        warning: '本机题库数据无法读取，已恢复为初始示例。损坏的数据已尽量另存备份。',
+      };
+    }
+  }
+
+  function persistState() {
+    state.updatedAt = new Date().toISOString();
+    try {
+      localStorage.setItem(
+        DATA_KEY,
+        JSON.stringify({
+          version: 1,
+          createdAt: state.createdAt,
+          updatedAt: state.updatedAt,
+          banks: state.banks,
+          attempts: state.attempts,
+        }),
+      );
+      return true;
+    } catch {
+      toast('保存失败：浏览器本地存储空间不足或被禁用。请先导出备份。', 'error', 6000);
+      return false;
+    }
+  }
+
+  function updateChrome() {
+    const bankCount = state.banks.length;
+    const wrongCount = getAllWrongItems().length;
+    const bankNode = $('#navBankCount');
+    const wrongNode = $('#navWrongCount');
+    if (bankNode) bankNode.textContent = bankCount ? String(bankCount) : '';
+    if (wrongNode) wrongNode.textContent = wrongCount ? String(wrongCount) : '';
+    updateConnectionPill();
+  }
+
+  function updateConnectionPill() {
+    const pill = $('#connectionPill');
+    const label = $('#connectionText');
+    if (!pill || !label) return;
+    pill.classList.toggle('is-file', !runtime.proxy);
+    if (runtime.proxy) {
+      label.textContent = '本地服务已连接';
+      pill.title = 'AI 请求通过本机服务转发，数据仍只保存在此浏览器。';
+    } else if (runtime.fileMode) {
+      label.textContent = '文件直连模式';
+      pill.title = '当前直接打开了页面文件，AI 请求需要浏览器直接跨域访问模型服务。';
+    } else {
+      label.textContent = '浏览器直连';
+      pill.title = '当前页面未连接题炼本地服务（GitHub Pages 等静态版属于这种情况），AI 请求会直接从浏览器发出。';
+    }
+  }
+
+  // ============================================================
+  // 统计
+  // ============================================================
+  function getAttemptTotal(attempt) {
+    if (Number.isFinite(Number(attempt.total))) return Number(attempt.total);
+    return Array.isArray(attempt.answers) ? attempt.answers.length : 0;
+  }
+
+  function getAttemptCorrect(attempt) {
+    if (Number.isFinite(Number(attempt.correct))) return Number(attempt.correct);
+    return Array.isArray(attempt.answers) ? attempt.answers.filter((item) => item.isCorrect).length : 0;
+  }
+
+  function getAttemptAccuracy(attempt) {
+    const total = getAttemptTotal(attempt);
+    return total ? getAttemptCorrect(attempt) / total : 0;
+  }
+
+  function getAttemptTime(attempt) {
+    const date = toDate(attempt.finishedAt) || toDate(attempt.startedAt);
+    return date ? date.getTime() : 0;
+  }
+
+  function getBankStats(bankId) {
+    let attemptsCount = 0;
+    let total = 0;
+    let correct = 0;
+    let durationSec = 0;
+    let lastAt = null;
+    let lastTime = 0;
+    for (const attempt of state.attempts) {
+      if (attempt.bankId !== bankId) continue;
+      attemptsCount += 1;
+      const attemptTotal = getAttemptTotal(attempt);
+      total += attemptTotal;
+      correct += Math.min(getAttemptCorrect(attempt), attemptTotal);
+      durationSec += Number(attempt.durationSec) || 0;
+      const time = getAttemptTime(attempt);
+      if (time > lastTime) {
+        lastTime = time;
+        lastAt = attempt.finishedAt || attempt.startedAt;
+      }
+    }
+    const accuracy = total ? correct / total : null;
+    return {
+      attempts: attemptsCount,
+      total,
+      correct,
+      wrong: total - correct,
+      durationSec,
+      lastAt,
+      accuracy,
+      errorRate: total ? (total - correct) / total : null,
+    };
+  }
+
+  function getGlobalStats() {
+    let total = 0;
+    let correct = 0;
+    let durationSec = 0;
+    const practicedBanks = new Set();
+    const practicedQuestions = new Set();
+    const bankQuestionSets = new Map(state.banks.map((bank) => [bank.id, new Set(bank.questions.map((q) => q.id))]));
+    for (const attempt of state.attempts) {
+      total += getAttemptTotal(attempt);
+      correct += getAttemptCorrect(attempt);
+      durationSec += Number(attempt.durationSec) || 0;
+      if (Array.isArray(attempt.answers) && attempt.answers.length) practicedBanks.add(attempt.bankId);
+      for (const answer of attempt.answers || []) {
+        const set = bankQuestionSets.get(attempt.bankId);
+        if (set?.has(answer.questionId)) practicedQuestions.add(`${attempt.bankId}|${answer.questionId}`);
+      }
+    }
+    return {
+      attempts: state.attempts.length,
+      total,
+      correct,
+      wrong: total - correct,
+      durationSec,
+      accuracy: total ? correct / total : null,
+      errorRate: total ? (total - correct) / total : null,
+      practicedBanks: practicedBanks.size,
+      practicedQuestions: practicedQuestions.size,
+    };
+  }
+
+  function getQuestionStats(bankId) {
+    const bank = findBank(bankId);
+    const map = new Map();
+    if (!bank) return map;
+    for (const question of bank.questions) {
+      map.set(question.id, {
+        attempts: 0,
+        correct: 0,
+        wrong: 0,
+        lastAt: null,
+        lastCorrect: null,
+        lastGiven: null,
+      });
+    }
+    const ordered = state.attempts
+      .map((attempt, index) => ({ attempt, index }))
+      .filter(({ attempt }) => attempt.bankId === bankId)
+      .sort((a, b) => getAttemptTime(a.attempt) - getAttemptTime(b.attempt) || a.index - b.index);
+    for (const { attempt } of ordered) {
+      for (const answer of attempt.answers || []) {
+        const stat = map.get(answer.questionId);
+        if (!stat) continue;
+        stat.attempts += 1;
+        if (answer.isCorrect) stat.correct += 1;
+        else stat.wrong += 1;
+        stat.lastAt = attempt.finishedAt || attempt.startedAt;
+        stat.lastCorrect = Boolean(answer.isCorrect);
+        stat.lastGiven = answer.given;
+      }
+    }
+    return map;
+  }
+
+  function getWrongIds(bankId) {
+    const bank = findBank(bankId);
+    if (!bank) return [];
+    const stats = getQuestionStats(bankId);
+    return bank.questions.filter((question) => stats.get(question.id)?.lastCorrect === false).map((question) => question.id);
+  }
+
+  function getAllWrongItems() {
+    const items = [];
+    for (const bank of state.banks) {
+      const stats = getQuestionStats(bank.id);
+      bank.questions.forEach((question, index) => {
+        const stat = stats.get(question.id);
+        if (stat && stat.lastCorrect === false) {
+          items.push({ bank, question, stats: stat, position: index + 1 });
+        }
+      });
+    }
+    return items;
+  }
+
+  function getWeakQuestionItems(limit = 5) {
+    const items = [];
+    for (const bank of state.banks) {
+      const stats = getQuestionStats(bank.id);
+      bank.questions.forEach((question, index) => {
+        const stat = stats.get(question.id);
+        if (!stat || !stat.attempts) return;
+        items.push({
+          bank,
+          question,
+          stats: stat,
+          position: index + 1,
+          errorRate: stat.wrong / stat.attempts,
+          accuracy: stat.correct / stat.attempts,
+        });
+      });
+    }
+    items.sort(
+      (a, b) =>
+        b.errorRate - a.errorRate ||
+        b.stats.attempts - a.stats.attempts ||
+        (toDate(b.stats.lastAt)?.getTime() || 0) - (toDate(a.stats.lastAt)?.getTime() || 0),
+    );
+    return items.slice(0, limit);
+  }
+
+  function getTypeStats() {
+    const map = { single: { total: 0, correct: 0 }, judge: { total: 0, correct: 0 }, fill: { total: 0, correct: 0 } };
+    const bankMap = new Map(state.banks.map((bank) => [bank.id, bank]));
+    for (const attempt of state.attempts) {
+      const bank = bankMap.get(attempt.bankId);
+      if (!bank) continue;
+      const questionMap = new Map(bank.questions.map((question) => [question.id, question]));
+      for (const answer of attempt.answers || []) {
+        const question = questionMap.get(answer.questionId);
+        if (!question) continue;
+        map[question.type].total += 1;
+        if (answer.isCorrect) map[question.type].correct += 1;
+      }
+    }
+    for (const type of TYPE_ORDER) {
+      map[type].accuracy = map[type].total ? map[type].correct / map[type].total : null;
+    }
+    return map;
+  }
+
+  function getDailyStats(days = 7) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const list = [];
+    const indexByKey = new Map();
+    for (let offset = days - 1; offset >= 0; offset -= 1) {
+      const date = new Date(today);
+      date.setDate(today.getDate() - offset);
+      const key = localDayKey(date);
+      const entry = {
+        key,
+        date,
+        label: offset === 0 ? '今天' : WEEKDAYS[date.getDay()],
+        dateLabel: `${date.getMonth() + 1}/${date.getDate()}`,
+        total: 0,
+        correct: 0,
+        accuracy: null,
+      };
+      indexByKey.set(key, list.length);
+      list.push(entry);
+    }
+    for (const attempt of state.attempts) {
+      const date = toDate(attempt.finishedAt) || toDate(attempt.startedAt);
+      if (!date) continue;
+      const index = indexByKey.get(localDayKey(date));
+      if (index === undefined) continue;
+      list[index].total += getAttemptTotal(attempt);
+      list[index].correct += getAttemptCorrect(attempt);
+    }
+    for (const entry of list) {
+      entry.accuracy = entry.total ? entry.correct / entry.total : null;
+    }
+    return list;
+  }
+
+  function getRecentAttempts(limit = 6) {
+    return state.attempts
+      .slice()
+      .sort((a, b) => getAttemptTime(b) - getAttemptTime(a))
+      .slice(0, limit);
+  }
+
+  function bankActivityTime(bank) {
+    const stats = getBankStats(bank.id);
+    const bankTime = toDate(bank.updatedAt)?.getTime() || toDate(bank.createdAt)?.getTime() || 0;
+    return Math.max(bankTime, stats.lastAt ? toDate(stats.lastAt)?.getTime() || 0 : 0);
+  }
+
+  function getSortedBanks() {
+    return state.banks.slice().sort((a, b) => bankActivityTime(b) - bankActivityTime(a));
+  }
+
+  function findBank(bankId) {
+    return state.banks.find((bank) => bank.id === bankId) || null;
+  }
+
+  function findQuestion(bank, questionId) {
+    return bank?.questions.find((question) => question.id === questionId) || null;
+  }
+
+  function getLastActiveBank() {
+    const recent = getRecentAttempts(1)[0];
+    if (recent) {
+      const bank = findBank(recent.bankId);
+      if (bank) return bank;
+    }
+    return getSortedBanks()[0] || null;
+  }
+
+  function getQuestionCounts(bank) {
+    const counts = { single: 0, judge: 0, fill: 0 };
+    for (const question of bank.questions) counts[question.type] += 1;
+    return counts;
+  }
+
+  function getBankSearchText(bank) {
+    return [bank.title, bank.subject, bank.description, KIND_META[bank.kind]?.label, ...bank.questions.map((question) => question.stem)]
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+  }
+
+  function averageTone(accuracy) {
+    if (accuracy === null || accuracy === undefined) return '';
+    if (accuracy >= 0.8) return '';
+    if (accuracy >= 0.6) return 'mid';
+    return 'low';
+  }
+
+  // ============================================================
+  // 提示条
+  // ============================================================
+  function toast(message, type = 'success', duration = 3600) {
+    const root = $('#toastRoot');
+    if (!root) return;
+    while (root.children.length >= 2) root.firstElementChild.remove();
+    const element = document.createElement('div');
+    element.className = `toast ${type}`;
+    element.setAttribute('role', 'status');
+    element.title = '点击关闭';
+    const iconName = type === 'error' ? 'alert' : type === 'info' ? 'info' : 'circle-check';
+    element.innerHTML = `${icon(iconName)}<span>${esc(message)}</span>`;
+    element.addEventListener('click', () => element.remove());
+    root.appendChild(element);
+    setTimeout(() => {
+      element.classList.add('is-leaving');
+      setTimeout(() => element.remove(), 260);
+    }, duration);
+  }
+
+  function clearToasts() {
+    const root = $('#toastRoot');
+    if (root) root.innerHTML = '';
+  }
+
+  // ============================================================
+  // 通用页面片段
+  // ============================================================
+  function renderPageHead({ eyebrow = '', title, desc = '', actions = '' }) {
+    return `
+      <div class="page-head">
+        <div class="page-head-copy">
+          ${eyebrow ? `<div class="eyebrow">${eyebrow}</div>` : ''}
+          <h1 class="page-title">${title}</h1>
+          ${desc ? `<p class="page-desc">${desc}</p>` : ''}
+        </div>
+        ${actions ? `<div class="page-head-actions">${actions}</div>` : ''}
+      </div>
+    `;
+  }
+
+  function emptyStateHtml({ iconName = 'library', title, text, action = '', className = '' }) {
+    return `
+      <div class="empty ${className}">
+        <span class="empty-mark">${icon(iconName)}</span>
+        <h3>${title}</h3>
+        <p>${text}</p>
+        ${action}
+      </div>
+    `;
+  }
+
+  function statCardHtml({ label, value, unit = '', note = '', iconName, tone = '' }) {
+    return `
+      <div class="stat-card ${tone ? `tone-${tone}` : ''}">
+        <div class="stat-top">${icon(iconName)}<span>${label}</span></div>
+        <div class="stat-value">${value}${unit ? `<span class="unit">${unit}</span>` : ''}</div>
+        <div class="stat-note">${note}</div>
+      </div>
+    `;
+  }
+
+  function kindMeta(kind) {
+    return KIND_META[kind] || KIND_META.import;
+  }
+
+  function bankCardHtml(bank, stats) {
+    const kind = kindMeta(bank.kind);
+    const counts = getQuestionCounts(bank);
+    const tags = TYPE_ORDER.filter((type) => counts[type] > 0)
+      .map((type) => `<span class="pill">${TYPE_META[type].short} ${counts[type]}</span>`)
+      .join('');
+    const hasAttempts = stats.attempts > 0;
+    const level = averageTone(stats.accuracy);
+    const width = stats.accuracy === null ? 0 : Math.round(stats.accuracy * 100);
+    return `
+      <article class="bank-card" data-kind="${esc(bank.kind)}" data-search="${esc(getBankSearchText(bank))}">
+        <div class="bank-top">
+          <span class="bank-subject">${esc(bank.subject || kind.label)}</span>
+          <span class="bank-kind">${icon(kind.icon)}${esc(kind.label)}</span>
+        </div>
+        <a class="bank-title" href="#/bank/${encodeURIComponent(bank.id)}">${esc(bank.title)}</a>
+        <p class="bank-desc">${esc(bank.description || '还没有简介，点击查看题目。')}</p>
+        <div class="bank-tags">${tags || `<span class="pill">共 ${bank.questions.length} 题</span>`}</div>
+        <div class="bank-accuracy">
+          <span class="bank-accuracy-label">正确率</span>
+          <span class="bank-progress"><i class="${level}" style="width:${width}%"></i></span>
+          <span class="bank-accuracy-value ${hasAttempts ? '' : 'is-empty'}">${hasAttempts ? formatPercent(stats.accuracy) : '未练习'}</span>
+        </div>
+        <div class="bank-extra">
+          ${hasAttempts
+            ? `<span>已练 <strong>${stats.attempts}</strong> 次</span><span>错误率 <strong>${formatPercent(stats.errorRate)}</strong></span>`
+            : '<span>还没有练习记录</span>'}
+        </div>
+        <div class="bank-card-foot">
+          <button class="btn btn-primary btn-sm" type="button" data-action="start-quiz" data-bank="${esc(bank.id)}" data-source="all">${icon('play')}开始练习</button>
+          <a class="btn btn-ghost btn-sm" href="#/bank/${encodeURIComponent(bank.id)}">查看</a>
+        </div>
+      </article>
+    `;
+  }
+
+  function weakListHtml(items) {
+    if (!items.length) return '<p class="field-hint">目前还没有可以分析的题目，先去练几题吧。</p>';
+    return `
+      <div class="weak-list">
+        ${items
+          .map(
+            (item) => `
+          <a class="weak-item" href="#/bank/${encodeURIComponent(item.bank.id)}">
+            <div>
+              <div class="weak-stem">${esc(item.question.stem)}</div>
+              <div class="weak-meta">${esc(truncate(item.bank.title, 22))} · 已练 ${item.stats.attempts} 次</div>
+            </div>
+            <div class="weak-rate">
+              <strong>${formatPercent(item.errorRate)}</strong>
+              <span>错误率</span>
+            </div>
+          </a>
+        `,
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  function recentAttemptsHtml(attempts) {
+    if (!attempts.length) return '<p class="field-hint">还没有练习记录。完成一次测验后，这里会出现你的成绩。</p>';
+    const items = [];
+    for (const attempt of attempts) {
+      const bank = findBank(attempt.bankId);
+      if (!bank) continue;
+      const accuracy = getAttemptAccuracy(attempt);
+      const tone = accuracy >= 0.8 ? '' : accuracy >= 0.6 ? 'mid' : 'low';
+      items.push(`
+        <div class="recent-item">
+          <div class="recent-score ${tone}">${Math.round(accuracy * 100)}%</div>
+          <div class="recent-main">
+            <a class="recent-title" href="#/bank/${encodeURIComponent(bank.id)}">${esc(bank.title)}</a>
+            <div class="recent-meta">${MODE_LABELS[attempt.mode] || '练习'} · 答对 ${getAttemptCorrect(attempt)}/${getAttemptTotal(attempt)} 题</div>
+          </div>
+          <div class="recent-time">${formatDateTime(attempt.finishedAt || attempt.startedAt)}</div>
+        </div>
+      `);
+    }
+    if (!items.length) return '<p class="field-hint">练习记录暂时无法显示。</p>';
+    return `<div class="recent-list">${items.join('')}</div>`;
+  }
+
+  function optionsStaticHtml(question, given, showGiven) {
+    const options = getDisplayOptions(question);
+    if (!options.length) return '';
+    const correctIndex = getCorrectIndex(question);
+    let givenIndex = -1;
+    if (showGiven) {
+      if (question.type === 'judge') givenIndex = given === true ? 0 : given === false ? 1 : -1;
+      if (question.type === 'single') givenIndex = Number.isInteger(Number(given)) ? Number(given) : -1;
+    }
+    return `
+      <div class="option-static">
+        ${options
+          .map((text, index) => {
+            const classes = ['option-static-item'];
+            if (index === correctIndex) classes.push('correct');
+            else if (index === givenIndex) classes.push('wrong');
+            return `
+              <div class="${classes.join(' ')}">
+                <span class="option-static-key">${optionLetter(index)}</span>
+                <span>${esc(text)}</span>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function answerLineHtml(question, given, showGiven) {
+    if (showGiven) {
+      const right = isGivenCorrect(question, given);
+      return `
+        <div class="answer-line">
+          <span>正确答案</span>
+          <strong>${esc(correctAnswerDisplay(question))}</strong>
+          <span>·</span>
+          <span>你的答案</span>
+          <span class="${right ? '' : 'your-wrong'}">${esc(givenAnswerDisplay(question, given))}</span>
+        </div>
+      `;
+    }
+    return `
+      <div class="answer-line">
+        <span>正确答案</span>
+        <strong>${esc(correctAnswerDisplay(question))}</strong>
+      </div>
+    `;
+  }
+
+  function explanationHtml(explanation) {
+    return `
+      <div class="explanation">
+        ${icon('lightbulb')}
+        <div><span class="explanation-label">解析</span>　${esc(explanation || '暂无解析。')}</div>
+      </div>
+    `;
+  }
+
+  function questionDetailsHtml({ position, question, metaHtml, given, showGiven = false, bodyExtra = '', open = false }) {
+    return `
+      <details class="question-item" data-type="${question.type}" ${open ? 'open' : ''}>
+        <summary>
+          <span class="q-index">${String(position).padStart(2, '0')}</span>
+          <div class="q-main">
+            <div class="q-meta">${metaHtml}</div>
+            <div class="q-stem">${renderStem(question.stem)}</div>
+          </div>
+          ${icon('chevron-right', 'q-chevron')}
+        </summary>
+        <div class="q-body">
+          <div class="q-divider"></div>
+          ${optionsStaticHtml(question, given, showGiven)}
+          ${answerLineHtml(question, given, showGiven)}
+          ${explanationHtml(question.explanation)}
+          ${bodyExtra}
+        </div>
+      </details>
+    `;
+  }
+
+  // ============================================================
+  // 学习台
+  // ============================================================
+  function renderHomePage() {
+    const stats = getGlobalStats();
+    const banks = getSortedBanks();
+    const recentBanks = banks.slice(0, 3);
+    const recentAttempts = getRecentAttempts(4);
+    const lastBank = getLastActiveBank();
+    const weakItems = getWeakQuestionItems(4);
+    const wrongCount = getAllWrongItems().length;
+    const totalQuestions = state.banks.reduce((sum, bank) => sum + bank.questions.length, 0);
+    const accuracyText = stats.accuracy === null ? '—' : formatPercent(stats.accuracy);
+
+    const heroSecondary = lastBank
+      ? `<button class="btn btn-ghost btn-lg" type="button" data-action="start-quiz" data-bank="${esc(lastBank.id)}" data-source="all" title="${esc(lastBank.title)}">${icon('play')}开始刷题</button>`
+      : '';
+
+    const hero = `
+      <section class="hero">
+        <div class="hero-copy">
+          <div class="hero-eyebrow">${icon('sparkles')} ${todayLabel()} · ${greetingText()}</div>
+          <h1>把一道题，<br><em>炼成一套题。</em></h1>
+          <p>输入一道题、一个主题，或一段资料，生成专属题库；在一次次练习里，让错误率成为你进步的刻度。</p>
+          <div class="hero-actions">
+            <a class="btn btn-accent btn-lg" href="#/new">${icon('plus')}新建题库${icon('arrow-right')}</a>
+            ${heroSecondary}
+          </div>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <div class="hero-ring"></div>
+          <div class="sheet sheet-back"></div>
+          <div class="sheet sheet-mid">
+            <div class="sheet-label">今日练习</div>
+            <div class="sheet-lines"><i></i><i></i><i></i></div>
+          </div>
+          <div class="sheet sheet-front">
+            <span class="sheet-chip">AI 出题</span>
+            <div class="sheet-question">TCP 为什么需要三次握手？</div>
+            <div class="sheet-options"><i></i><i></i><i></i></div>
+          </div>
+          <div class="seal">炼</div>
+        </div>
+      </section>
+    `;
+
+    const statCards = `
+      <div class="stat-grid">
+        ${statCardHtml({
+          label: '累计答题',
+          value: stats.total,
+          unit: '题',
+          note: `${stats.attempts} 次练习`,
+          iconName: 'circle-check',
+          tone: 'accent',
+        })}
+        ${statCardHtml({
+          label: '综合正确率',
+          value: accuracyText,
+          note: stats.total ? `错误率 ${formatPercent(stats.errorRate)}` : '完成一次测验即可生成',
+          iconName: 'target',
+          tone: 'gold',
+        })}
+        ${statCardHtml({
+          label: '待巩固错题',
+          value: wrongCount,
+          unit: '题',
+          note: '最近一次作答仍错误',
+          iconName: 'alert',
+          tone: 'red',
+        })}
+        ${statCardHtml({
+          label: '我的题库',
+          value: state.banks.length,
+          unit: '个',
+          note: `共 ${totalQuestions} 道题`,
+          iconName: 'library',
+        })}
+      </div>
+    `;
+
+    const bankSection = banks.length
+      ? `
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">最近题库</h2>
+            <p class="section-desc">从上次停下的地方，继续往前一点。</p>
+          </div>
+          <a class="section-link" href="#/banks">全部题库 ${icon('arrow-right')}</a>
+        </div>
+        <div class="bank-grid">
+          ${recentBanks.map((bank) => bankCardHtml(bank, getBankStats(bank.id))).join('')}
+        </div>
+      `
+      : emptyStateHtml({
+          iconName: 'library',
+          title: '题库还是空的',
+          text: '输入一道题、一个主题，或者粘贴一段学习资料，炼出你的第一个题库。',
+          action: `<a class="btn btn-primary" href="#/new">${icon('plus')}新建题库</a>`,
+        });
+
+    let lowerSection = '';
+    if (state.banks.length && stats.attempts > 0) {
+      lowerSection = `
+        <div class="dash-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">${icon('target')}最需要巩固</div>
+                <div class="panel-sub">按错误率排序，点击可回到对应题库。</div>
+              </div>
+              <a class="section-link" href="#/wrong">错题本 ${icon('arrow-right')}</a>
+            </div>
+            ${weakListHtml(weakItems)}
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">${icon('clock')}最近练习</div>
+                <div class="panel-sub">每一次提交，都在更新你的错误率。</div>
+              </div>
+              <a class="section-link" href="#/stats">数据统计 ${icon('arrow-right')}</a>
+            </div>
+            ${recentAttemptsHtml(recentAttempts)}
+          </div>
+        </div>
+      `;
+    } else if (state.banks.length && stats.attempts === 0) {
+      lowerSection = `
+        <div class="dash-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">${icon('zap')}这样用，更有效</div>
+                <div class="panel-sub">题库、练习和错题本会自动连成一条学习闭环。</div>
+              </div>
+            </div>
+            <div class="side-steps">
+              <div class="side-step">
+                <span class="side-step-num">1</span>
+                <div class="side-step-copy"><strong>先做一次小测验</strong>从示例题库或自己生成的题库开始，练习模式会即时给出答案与解析。</div>
+              </div>
+              <div class="side-step">
+                <span class="side-step-num">2</span>
+                <div class="side-step-copy"><strong>让错题本替你记重点</strong>最近一次仍答错的题会被收进错题本，下一次答对就会自动移出。</div>
+              </div>
+              <div class="side-step">
+                <span class="side-step-num">3</span>
+                <div class="side-step-copy"><strong>用数据决定下一步</strong>在「数据统计」里看错误率趋势，把时间留给最值得巩固的题。</div>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-title">${icon('lightbulb')}两个小提醒</div>
+                <div class="panel-sub">不必追求一次全对，稳定地减少错误就好。</div>
+              </div>
+            </div>
+            <div class="side-tip"><span>${icon('target')}</span><div><strong>错题本按「最近一次」更新。</strong>同一道题，下一次答对就会自动移出。</div></div>
+            <div class="side-tip"><span>${icon('shield')}</span><div><strong>数据只在当前浏览器里。</strong>换电脑或清理浏览器前，记得先导出备份。</div></div>
+            <div class="side-tip"><span>${icon('sparkles')}</span><div><strong>AI 生成后先扫一眼题目。</strong>如果有不严谨的地方，可以用更具体的题目或资料重新生成。</div></div>
+          </div>
+        </div>
+      `;
+    }
+
+    return `${hero}${statCards}${bankSection}${lowerSection}`;
+  }
+
+  // ============================================================
+  // 我的题库
+  // ============================================================
+  function renderBanksPage() {
+    const banks = getSortedBanks();
+    const totalQuestions = state.banks.reduce((sum, bank) => sum + bank.questions.length, 0);
+    const head = renderPageHead({
+      eyebrow: `${icon('library')} 题库`,
+      title: '我的题库',
+      desc: '每一个题库，都是一组被你拆解过的知识点。选择一个开始练习，或者继续新建。',
+      actions: `<a class="btn btn-primary" href="#/new">${icon('plus')}新建题库</a>`,
+    });
+
+    if (!banks.length) {
+      return `${head}${emptyStateHtml({
+        iconName: 'library',
+        title: '还没有题库',
+        text: '输入一道题、一个主题，或粘贴一段资料，开始炼出第一套题库。',
+        action: `<a class="btn btn-primary" href="#/new">${icon('plus')}新建题库</a>`,
+      })}`;
+    }
+
+    return `
+      ${head}
+      <div class="bank-toolbar">
+        <div class="search-box">
+          ${icon('search')}
+          <input id="bankSearch" type="search" placeholder="搜索题库名称、学科或题干…" autocomplete="off" aria-label="搜索题库">
+        </div>
+        <span class="toolbar-note" id="bankListCount">${banks.length} 个题库 · 共 ${totalQuestions} 道题</span>
+      </div>
+      <div class="bank-grid" id="bankGrid">
+        ${banks.map((bank) => bankCardHtml(bank, getBankStats(bank.id))).join('')}
+      </div>
+      <div class="empty no-result hidden" id="noBankResult">
+        <span class="empty-mark">${icon('search')}</span>
+        <h3>没有找到匹配的题库</h3>
+        <p>换一个更短的关键词试试，或者新建一个题库。</p>
+      </div>
+    `;
+  }
+
+  function attachBanksPage() {
+    const input = $('#bankSearch');
+    const grid = $('#bankGrid');
+    if (!input || !grid) return;
+    const cards = $$('.bank-card', grid);
+    const noResult = $('#noBankResult');
+    const countLabel = $('#bankListCount');
+    const total = cards.length;
+    const totalQuestions = state.banks.reduce((sum, bank) => sum + bank.questions.length, 0);
+
+    const applyFilter = () => {
+      const query = input.value.trim().toLowerCase();
+      let visible = 0;
+      for (const card of cards) {
+        const haystack = card.dataset.search || '';
+        const matched = !query || haystack.includes(query);
+        card.classList.toggle('hidden', !matched);
+        if (matched) visible += 1;
+      }
+      if (noResult) noResult.classList.toggle('hidden', visible !== 0);
+      if (countLabel) {
+        countLabel.textContent = query
+          ? `${visible} / ${total} 个题库`
+          : `${total} 个题库 · 共 ${totalQuestions} 道题`;
+      }
+    };
+
+    input.addEventListener('input', applyFilter);
+  }
+
+  // ============================================================
+  // 题库详情
+  // ============================================================
+  function renderBankDetailPage(bank) {
+    const stats = getBankStats(bank.id);
+    const wrongCount = getWrongIds(bank.id).length;
+    const counts = getQuestionCounts(bank);
+    const questionStats = getQuestionStats(bank.id);
+    const kind = kindMeta(bank.kind);
+    const filterButtons = [
+      { key: 'all', label: '全部', count: bank.questions.length },
+      ...TYPE_ORDER.filter((type) => counts[type] > 0).map((type) => ({
+        key: type,
+        label: TYPE_META[type].short,
+        count: counts[type],
+      })),
+    ];
+
+    const hero = `
+      <div class="bank-hero">
+        <div class="bank-hero-copy">
+          <div class="bank-hero-meta">
+            <span class="pill">${icon(kind.icon)} ${esc(kind.label)}</span>
+            <span class="pill">${icon('book')} ${esc(bank.subject || '未分类')}</span>
+            <span class="pill">${icon('clock')} 创建于 ${formatDate(bank.createdAt)}</span>
+          </div>
+          <h1>${esc(bank.title)}</h1>
+          <p class="bank-hero-desc">${esc(bank.description || '这个题库还没有简介。')}</p>
+          <div class="bank-hero-actions">
+            <button class="btn btn-primary" type="button" data-action="start-quiz" data-bank="${esc(bank.id)}" data-source="all">${icon('play')}开始测验</button>
+            ${wrongCount ? `<button class="btn btn-accent" type="button" data-action="start-quiz" data-bank="${esc(bank.id)}" data-source="wrong">${icon('alert')}只练错题 ${wrongCount}</button>` : ''}
+            <button class="btn btn-ghost" type="button" data-action="rename-bank" data-bank="${esc(bank.id)}">${icon('edit')}重命名</button>
+            <button class="btn btn-danger-ghost" type="button" data-action="delete-bank" data-bank="${esc(bank.id)}">${icon('trash')}删除</button>
+          </div>
+        </div>
+        <div class="bank-hero-stats">
+          <div class="bank-hero-stat">
+            <strong>${bank.questions.length}</strong>
+            <span>道题目</span>
+            <small>${Object.entries(counts).filter(([, n]) => n > 0).map(([type, n]) => `${TYPE_META[type].short} ${n}`).join(' · ')}</small>
+          </div>
+          <div class="bank-hero-stat">
+            <strong>${stats.attempts}</strong>
+            <span>次练习</span>
+            <small>${wrongCount ? `${wrongCount} 道待巩固` : '暂无错题'}</small>
+          </div>
+          <div class="bank-hero-stat">
+            <strong>${formatPercent(stats.accuracy)}</strong>
+            <span>正确率</span>
+            <small>${stats.total ? `答对 ${stats.correct} / ${stats.total}` : '还没有练习记录'}</small>
+          </div>
+          <div class="bank-hero-stat">
+            <strong>${formatPercent(stats.errorRate)}</strong>
+            <span>错误率</span>
+            <small>${stats.total ? `累计 ${stats.wrong} 题次` : '还没有练习记录'}</small>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const questions = bank.questions
+      .map((question, index) => {
+        const stat = questionStats.get(question.id);
+        const accuracy = stat?.attempts ? stat.correct / stat.attempts : null;
+        const statClass = !stat?.attempts ? 'stat-none' : accuracy >= 0.8 ? 'stat-ok' : accuracy < 0.6 ? 'stat-warn' : '';
+        const meta = `
+          ${questionTypeBadge(question.type)}
+          ${stat?.attempts ? `<span class="${statClass}">正确率 ${formatPercent(accuracy)}</span><span>已练 ${stat.attempts} 次</span>` : '<span class="stat-none">尚未练习</span>'}
+        `;
+        return questionDetailsHtml({
+          position: index + 1,
+          question,
+          metaHtml: meta,
+          given: undefined,
+          showGiven: false,
+        });
+      })
+      .join('');
+
+    return `
+      <a class="back-link" href="#/banks">${icon('arrow-left')}返回我的题库</a>
+      ${hero}
+      <section class="question-area">
+        <div class="section-head compact">
+          <div>
+            <h2 class="section-title">题目与解析 <small>共 ${bank.questions.length} 题</small></h2>
+            <p class="section-desc">点击任意题目，展开选项、正确答案和解析。</p>
+          </div>
+        </div>
+        <div class="question-toolbar">
+          <div class="filter-chips" id="bankQuestionFilters">
+            ${filterButtons
+              .map(
+                (item) => `
+              <button class="filter-chip ${item.key === 'all' ? 'is-active' : ''}" type="button" data-filter="${item.key}" aria-pressed="${item.key === 'all'}">
+                ${item.label} <small>${item.count}</small>
+              </button>
+            `,
+              )
+              .join('')}
+          </div>
+          <span class="toolbar-note">${wrongCount ? `${wrongCount} 道最近答错` : '还没有错题'}</span>
+        </div>
+        <div class="question-list" id="bankQuestionList">${questions}</div>
+      </section>
+    `;
+  }
+
+  function attachBankDetailPage() {
+    const chips = $$('#bankQuestionFilters .filter-chip');
+    const items = $$('#bankQuestionList .question-item');
+    for (const chip of chips) {
+      chip.addEventListener('click', () => {
+        const filter = chip.dataset.filter || 'all';
+        for (const other of chips) {
+          const active = other === chip;
+          other.classList.toggle('is-active', active);
+          other.setAttribute('aria-pressed', String(active));
+        }
+        for (const item of items) {
+          item.classList.toggle('hidden', filter !== 'all' && item.dataset.type !== filter);
+        }
+      });
+    }
+  }
+
+  // ============================================================
+  // 错题本
+  // ============================================================
+  function renderWrongPage() {
+    const items = getAllWrongItems();
+    const head = renderPageHead({
+      eyebrow: `${icon('alert')} 错题本`,
+      title: '错题本',
+      desc: '这里收录「最近一次作答仍然错误」的题目。下一次答对，它就会自动移出。',
+    });
+
+    if (!items.length) {
+      return `${head}${emptyStateHtml({
+        iconName: 'circle-check',
+        title: '错题本是空的',
+        text: '这通常是个好信号。完成测验后，最近一次仍然答错的题会被自动收进来；答对之后又会自动移出。',
+        action: `<a class="btn btn-primary" href="#/banks">${icon('play')}去练几题</a>`,
+      })}`;
+    }
+
+    const groups = new Map();
+    for (const item of items) {
+      if (!groups.has(item.bank.id)) groups.set(item.bank.id, { bank: item.bank, items: [] });
+      groups.get(item.bank.id).items.push(item);
+    }
+    const groupList = [...groups.values()].sort((a, b) => b.items.length - a.items.length);
+
+    const overview = `
+      <div class="wrong-overview">
+        <div class="wrong-overview-copy">
+          <div class="wrong-overview-mark">错</div>
+          <div>
+            <h3>${items.length} 道题，等你回头收拾</h3>
+            <p>错题本按题库分组。先弄懂一道，再去下一道；不必一次清空。</p>
+          </div>
+        </div>
+        <a class="btn btn-soft btn-sm" href="#/stats">${icon('chart')}查看数据统计</a>
+      </div>
+    `;
+
+    const groupsHtml = groupList
+      .map(({ bank, items: groupItems }) => {
+        const rows = groupItems
+          .map(({ question, stats, position }) => {
+            const accuracy = stats.attempts ? stats.correct / stats.attempts : 0;
+            const meta = `
+              ${questionTypeBadge(question.type)}
+              <span class="stat-warn">已练 ${stats.attempts} 次 · 错误率 ${formatPercent(1 - accuracy)}</span>
+              <span>最近答错 ${formatDateTime(stats.lastAt)}</span>
+            `;
+            const extra = `
+              <div class="wrong-item-actions">
+                <button class="btn btn-primary btn-xs" type="button" data-action="start-single" data-bank="${esc(bank.id)}" data-qid="${esc(question.id)}">${icon('rotate')}练这道</button>
+                <a class="btn btn-ghost btn-xs" href="#/bank/${encodeURIComponent(bank.id)}">查看完整题库</a>
+              </div>
+            `;
+            return questionDetailsHtml({
+              position,
+              question,
+              metaHtml: meta,
+              given: stats.lastGiven,
+              showGiven: true,
+              bodyExtra: extra,
+            });
+          })
+          .join('');
+        return `
+          <section class="wrong-group">
+            <div class="wrong-group-head">
+              <span class="wrong-group-mark">${icon('alert')}</span>
+              <div class="wrong-group-title">
+                <h3>${esc(bank.title)}</h3>
+                <p>${groupItems.length} 道待巩固 · 最近一次仍答错</p>
+              </div>
+              <button class="btn btn-primary btn-sm" type="button" data-action="start-quiz" data-bank="${esc(bank.id)}" data-source="wrong">${icon('play')}练这组错题</button>
+            </div>
+            ${rows}
+          </section>
+        `;
+      })
+      .join('');
+
+    return `${head}${overview}<div class="wrong-groups">${groupsHtml}</div>`;
+  }
+
+  // ============================================================
+  // 新建题库
+  // ============================================================
+  function aiStatusHtml() {
+    const status = getAiStatus();
+    const showWarning = !status.ready || Boolean(status.modeWarning);
+    return `
+      <div class="ai-status ${showWarning ? 'is-warn' : 'is-ready'}" id="aiStatus">
+        <span class="status-dot"></span>
+        <span class="ai-status-text">
+          ${esc(status.text)}
+          ${status.modeWarning ? `<small>${esc(status.modeWarning)}</small>` : ''}
+        </span>
+        <a class="link-btn" href="#/settings">${status.ready ? '设置' : '去配置'}${icon('arrow-right')}</a>
+      </div>
+    `;
+  }
+
+  function renderTypePicks() {
+    return TYPE_ORDER.map(
+      (type) => `
+        <label class="type-pick">
+          <input type="checkbox" name="types" value="${type}" checked>
+          <span class="type-pick-box">
+            <span class="type-pick-icon">${TYPE_META[type].mark}</span>
+            <span class="type-pick-copy">
+              <strong>${TYPE_META[type].label}</strong>
+              <small>${TYPE_META[type].desc}</small>
+            </span>
+          </span>
+        </label>
+      `,
+    ).join('');
+  }
+
+  function renderNewPage() {
+    const fileEngineDefault = getAiStatus().ready ? 'ai' : 'local';
+    const fileEngineHintText =
+      fileEngineDefault === 'ai'
+        ? 'AI 会先识别课程，再围绕文件内容和该课程的核心知识点出题。'
+        : 'AI 接口暂未配置，默认先用本地引擎出题；也可以选择 AI 出题，配置好接口后再试。';
+    const fileNotice = runtime.proxy
+      ? '旧版 .doc 由本地服务解析，不会上传到外网；PDF、DOCX、PPTX 在浏览器内解析。'
+      : '当前为静态网页版：PDF、DOCX、PPTX 在浏览器内解析；旧版 .doc 需要本地完整版。';
+    const fileSupportText = runtime.proxy
+      ? '支持 PDF、Word（DOCX / DOC）、PPTX、TXT、Markdown、HTML，单个文件不超过 30 MB'
+      : '支持 PDF、Word（DOCX）、PPTX、TXT、Markdown、HTML，单个文件不超过 30 MB';
+    const fileAccept = runtime.proxy
+      ? Extractor.ACCEPT_ATTRIBUTE
+      : Extractor.ACCEPT_ATTRIBUTE.split(',')
+          .filter((item) => item !== '.doc')
+          .join(',');
+    const head = renderPageHead({
+      eyebrow: `${icon('plus')} 新建题库`,
+      title: '从一个输入，长出一套题。',
+      desc: '输入一道题、一个主题，粘贴一段资料，或者直接上传 PDF / Word / PPT 课程文件。系统会识别课程，并据此生成题库。',
+    });
+
+    const aiPane = `
+      <section class="mode-pane" id="aiPane" role="tabpanel" aria-labelledby="modeTabAi">
+        ${aiStatusHtml()}
+        <div class="field">
+          <label class="field-label" for="topicPrompt">题目 / 主题 / 知识点 <small>输入一道题，也可以输入一个主题</small></label>
+          <textarea
+            class="field-textarea prompt-area"
+            id="topicPrompt"
+            name="topicPrompt"
+            maxlength="4000"
+            placeholder="例如：为什么 TCP 建立连接需要三次握手？&#10;或者：C 语言指针与数组&#10;也可以输入一个知识点，AI 会围绕它扩展成一套题。"
+          ></textarea>
+        </div>
+        <div class="example-row">
+          <span class="example-label">试试这些</span>
+          ${AI_TOPIC_EXAMPLES.map(
+            (topic) => `<button class="example-chip" type="button" data-example-topic="${esc(topic)}">${esc(topic)}</button>`,
+          ).join('')}
+        </div>
+      </section>
+    `;
+
+    const localPane = `
+      <section class="mode-pane hidden" id="localPane" role="tabpanel" aria-labelledby="modeTabLocal">
+        <div class="ai-status is-ready">
+          <span class="status-dot"></span>
+          <span class="ai-status-text">
+            完全在本机运行，不联网、不消耗 API 额度。
+            <small>解析会附上资料原文，建议做题前快速核对一下。</small>
+          </span>
+        </div>
+        <div class="field">
+          <label class="field-label" for="materialInput">学习资料 <small>至少两三句话</small></label>
+          <textarea
+            class="field-textarea prompt-area"
+            id="materialInput"
+            name="materialInput"
+            maxlength="20000"
+            placeholder="把笔记、课文或知识点粘贴到这里。&#10;&#10;小技巧：用「」或 **加粗** 标出重点词，出题会更准确。"
+          ></textarea>
+        </div>
+        <div class="example-row">
+          <span class="example-label">没有资料？</span>
+          <button class="example-chip" type="button" data-example-material="tcp">填入 TCP/IP 示例</button>
+          <button class="example-chip" type="button" data-example-material="photosynthesis">填入光合作用示例</button>
+        </div>
+      </section>
+    `;
+
+    const filePane = `
+      <section class="mode-pane hidden" id="filePane" role="tabpanel" aria-labelledby="modeTabFile">
+        <div class="ai-status">
+          <span class="status-dot"></span>
+          <span class="ai-status-text">
+            课程文件只在本机读取；使用 AI 出题时，仅提取出的文字会发送给你配置的模型服务。
+            <small>${fileNotice}</small>
+          </span>
+        </div>
+        <input class="hidden" id="courseFileInput" type="file" accept="${fileAccept}">
+        <label class="file-drop" id="courseFileDrop" for="courseFileInput" tabindex="0">
+          <span class="file-drop-icon">${icon('upload')}</span>
+          <span class="file-drop-copy">
+            <strong id="fileDropTitle">点击选择，或把课程文件拖到这里</strong>
+            <small id="fileDropSub">${fileSupportText}</small>
+          </span>
+        </label>
+        <div class="file-card hidden" id="fileCard">
+          <span class="file-type" id="fileTypeBadge">PDF</span>
+          <div class="file-card-main">
+            <strong id="fileCardName"></strong>
+            <small id="fileCardMeta"></small>
+          </div>
+          <button class="link-btn file-remove" type="button" id="removeCourseFileBtn">${icon('x')}移除</button>
+        </div>
+        <div class="file-detected hidden" id="fileDetected">
+          <div class="file-detected-head">
+            <span class="eyebrow">${icon('sparkles')}自动识别到的课程</span>
+            <span class="pill" id="fileCategory"></span>
+          </div>
+          <strong id="fileDetectedCourse"></strong>
+          <p id="fileDetectedReason"></p>
+        </div>
+        <details class="file-preview hidden" id="filePreview">
+          <summary>查看提取的文本预览</summary>
+          <pre id="filePreviewText"></pre>
+        </details>
+        <div class="file-warning hidden" id="fileWarning"></div>
+        <div class="field file-course-field">
+          <label class="field-label" for="courseName">课程名称 <small>识别结果可手动修改</small></label>
+          <input class="field-input" id="courseName" name="courseName" type="text" maxlength="60" placeholder="上传文件后自动识别，例如：C 语言程序设计" autocomplete="off">
+        </div>
+        <div class="form-section file-engine-section">
+          <div class="form-section-title">出题方式 <small>识别课程后，用 AI 或本地引擎出题</small></div>
+          <div class="segmented" data-segment="engine" data-target="fileEngine" role="group" aria-label="文件出题方式">
+            <button class="segment ${fileEngineDefault === 'ai' ? 'is-active' : ''}" type="button" data-value="ai">AI 出题</button>
+            <button class="segment ${fileEngineDefault === 'local' ? 'is-active' : ''}" type="button" data-value="local">本地出题</button>
+          </div>
+          <input type="hidden" id="fileEngine" value="${fileEngineDefault}">
+          <p class="field-hint" id="fileEngineHint">${esc(fileEngineHintText)}</p>
+        </div>
+      </section>
+    `;
+
+    const form = `
+      <form class="form-card" id="newBankForm" novalidate>
+        <div class="mode-tabs" role="tablist" aria-label="出题方式">
+          <button class="mode-tab is-active" type="button" role="tab" id="modeTabAi" aria-selected="true" aria-controls="aiPane" data-mode-tab="ai">
+            ${icon('sparkles')} AI 智能出题
+          </button>
+          <button class="mode-tab" type="button" role="tab" id="modeTabLocal" aria-selected="false" aria-controls="localPane" data-mode-tab="local">
+            ${icon('layers')} 本地资料出题
+          </button>
+          <button class="mode-tab" type="button" role="tab" id="modeTabFile" aria-selected="false" aria-controls="filePane" data-mode-tab="file">
+            ${icon('file')} 文件识别出题
+          </button>
+        </div>
+        ${aiPane}
+        ${localPane}
+        ${filePane}
+        <div class="form-section">
+          <div class="field">
+            <label class="field-label" for="bankTitle">题库名称 <small>可选，不填会自动命名</small></label>
+            <input class="field-input" id="bankTitle" name="bankTitle" maxlength="80" placeholder="不填则由 AI 自动命名" autocomplete="off">
+          </div>
+        </div>
+        <div class="form-section">
+          <div class="form-section-title">出题设置 <small>最多 100 题，题量越大耗时越久</small></div>
+          <div class="field-row count-difficulty-row">
+            <div class="field">
+              <div class="field-label">题目数量 <small>最多 100 题</small></div>
+              <div class="segmented" data-segment="count" data-target="newCount" role="group" aria-label="题目数量">
+                ${AI_COUNT_OPTIONS.map(
+                  (count) => `<button class="segment ${count === 10 ? 'is-active' : ''}" type="button" data-value="${count}">${count} 题</button>`,
+                ).join('')}
+              </div>
+              <input type="hidden" id="newCount" value="10">
+            </div>
+            <div class="field" id="difficultyBlock">
+              <div class="field-label">难度</div>
+              <div class="segmented" data-segment="difficulty" data-target="newDifficulty" role="group" aria-label="难度">
+                ${Object.entries(DIFFICULTY_META)
+                  .map(
+                    ([key, meta]) =>
+                      `<button class="segment ${key === 'medium' ? 'is-active' : ''}" type="button" data-value="${key}">${meta.label}</button>`,
+                  )
+                  .join('')}
+              </div>
+              <input type="hidden" id="newDifficulty" value="medium">
+            </div>
+          </div>
+          <div class="form-section" id="typeBlock">
+            <div class="form-section-title">题型 <small>至少选择一种</small></div>
+            <div class="type-picks">
+              ${renderTypePicks()}
+            </div>
+          </div>
+        </div>
+        <div class="generate-row">
+          <div class="generate-note">
+            ${icon('lock')}
+            <span id="generateNoteText">AI 请求只会发送给你配置的模型服务；生成的题目保存在本机。</span>
+          </div>
+          <button class="btn btn-primary btn-lg" type="submit" id="generateBtn">
+            <svg class="icon" aria-hidden="true"><use id="generateBtnIcon" href="#ico-sparkles"></use></svg>
+            <span id="generateBtnLabel">生成题库</span>
+          </button>
+        </div>
+        <div class="gen-error" id="genError" role="alert"></div>
+      </form>
+    `;
+
+    const side = `
+      <aside class="side-stack" aria-label="出题说明">
+        <div class="side-card dark">
+          <div class="side-card-title">${icon('zap')} 从输入到开练，只要三步</div>
+          <div class="side-steps">
+            <div class="side-step">
+              <span class="side-step-num">1</span>
+              <div class="side-step-copy"><strong>输入</strong>写下题目、主题或知识点；粘贴一段资料；或者上传课程文件，让系统识别课程并据此出题。</div>
+            </div>
+            <div class="side-step">
+              <span class="side-step-num">2</span>
+              <div class="side-step-copy"><strong>检查</strong>生成的题目会保留选项、答案和解析。先扫一眼，确认它符合你的学习目标。</div>
+            </div>
+            <div class="side-step">
+              <span class="side-step-num">3</span>
+              <div class="side-step-copy"><strong>反复练</strong>练习模式即时反馈，考试模式统一交卷。错误率会跟着每次作答自动更新。</div>
+            </div>
+          </div>
+        </div>
+        <div class="side-card">
+          <div class="side-card-title">${icon('lightbulb')} 出题小贴士</div>
+          <div class="side-tip"><span>${icon('target')}</span><div>题目越具体，生成的题越贴合。比如「TCP 三次握手」比「计算机网络」更聚焦。</div></div>
+          <div class="side-tip"><span>${icon('file')}</span><div>上传 PDF、Word、PPT 或文本文件后，系统会根据文件名和内容识别课程；识别结果可以手动修改。</div></div>
+          <div class="side-tip"><span>${icon('shield')}</span><div>没有 API Key？上传课程文件或粘贴资料后选择“本地出题”，完全离线也能生成题库。</div></div>
+          <a class="side-help" href="#/settings">${icon('key')} 没有准备好 AI 接口？去设置 ${icon('arrow-right')}</a>
+        </div>
+      </aside>
+    `;
+
+    return `${head}<div class="new-layout">${form}${side}</div>`;
+  }
+
+  function addGeneratedBank({ title, subject, description, questions, kind = 'ai' }) {
+    const now = new Date().toISOString();
+    const usedQuestionIds = new Set();
+    const safeQuestions = questions.map((question) => {
+      const copy = { ...question };
+      if (!copy.id || usedQuestionIds.has(copy.id)) copy.id = uid('q');
+      usedQuestionIds.add(copy.id);
+      return copy;
+    });
+    const bank = {
+      id: uid('bank'),
+      title: truncate(String(title || '未命名题库').trim(), 80) || '未命名题库',
+      subject: truncate(String(subject || kindMeta(kind).label).trim(), 48) || kindMeta(kind).label,
+      description: truncate(String(description || '').trim(), 260),
+      kind: Object.prototype.hasOwnProperty.call(KIND_META, kind) ? kind : 'import',
+      createdAt: now,
+      updatedAt: now,
+      questions: safeQuestions,
+    };
+    state.banks.unshift(bank);
+    persistState();
+    updateChrome();
+    return bank;
+  }
+
+  function clearGenError() {
+    const box = $('#genError');
+    if (!box) return;
+    box.classList.remove('show');
+    box.innerHTML = '';
+  }
+
+  function showGenError(errorTitle, message, { settingsLink = false } = {}) {
+    const box = $('#genError');
+    if (!box) {
+      toast(`${errorTitle}：${message}`, 'error', 6000);
+      return;
+    }
+    box.innerHTML = `
+      ${icon('alert')}
+      <div class="gen-error-copy">
+        <strong>${esc(errorTitle)}</strong>
+        <span>${esc(message).replace(/\n/g, '<br>')}</span>
+        ${settingsLink ? `<div><a class="btn btn-ghost btn-xs" href="#/settings">去 AI 设置 ${icon('arrow-right')}</a></div>` : ''}
+      </div>
+    `;
+    box.classList.add('show');
+    box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }
+
+  function showGenerationOverlay() {
+    removeGenerationOverlay();
+    const overlay = document.createElement('div');
+    overlay.className = 'gen-overlay';
+    overlay.id = 'genOverlay';
+    overlay.setAttribute('role', 'status');
+    overlay.innerHTML = `
+      <div class="gen-dialog">
+        <div class="gen-spinner"></div>
+        <h3 class="gen-title">正在炼题…</h3>
+        <p class="gen-message" id="genMessage">正在拆解题目中的知识点…</p>
+        <p class="gen-sub" id="genSub">模型正在组织答案；题目较多时会自动分批生成，可能需要更久。</p>
+        <button class="btn btn-ghost" type="button" data-action="cancel-generation">取消生成</button>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const messages = [
+      '正在拆解题目中的知识点…',
+      '正在安排题型与难度…',
+      '正在校准选项、答案与解析…',
+      '正在把题目整理成题库…',
+    ];
+    let index = 0;
+    ui.genTimer = setInterval(() => {
+      index = (index + 1) % messages.length;
+      const node = $('#genMessage');
+      if (node && !ui.genProgressText) node.textContent = messages[index];
+    }, 2200);
+  }
+
+  function updateGenerationProgress(completed, total) {
+    if (!completed || !total) return;
+    ui.genProgressText = `已生成 ${completed} / ${total} 道题…`;
+    const message = $('#genMessage');
+    if (message) message.textContent = ui.genProgressText;
+    const sub = $('#genSub');
+    if (sub) sub.textContent = '题目较多时会自动分批生成，请保持页面开启；可以随时取消。';
+  }
+
+  function removeGenerationOverlay() {
+    if (ui.genTimer) {
+      clearInterval(ui.genTimer);
+      ui.genTimer = null;
+    }
+    ui.genProgressText = '';
+    const overlay = $('#genOverlay');
+    if (overlay) overlay.remove();
+  }
+
+  function cancelGeneration() {
+    if (ui.genAbort) ui.genAbort.abort();
+    removeGenerationOverlay();
+  }
+
+  function showFileExtractOverlay(fileName) {
+    removeFileExtractOverlay();
+    clearToasts();
+    const overlay = document.createElement('div');
+    overlay.className = 'gen-overlay';
+    overlay.id = 'fileExtractOverlay';
+    overlay.setAttribute('role', 'status');
+    overlay.innerHTML = `
+      <div class="gen-dialog">
+        <div class="gen-spinner"></div>
+        <h3 class="gen-title">正在读取课程文件…</h3>
+        <p class="gen-message" id="fileExtractMessage">正在提取文件中的文字…</p>
+        <p class="gen-sub" id="fileExtractSub"></p>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const sub = document.getElementById('fileExtractSub');
+    if (sub) sub.textContent = fileName ? `文件：${fileName}` : '';
+    const messages = [
+      '正在提取文件中的文字…',
+      '正在整理段落与内容结构…',
+      '正在识别课程与知识点…',
+    ];
+    let index = 0;
+    ui.fileExtractTimer = setInterval(() => {
+      index = (index + 1) % messages.length;
+      const node = document.getElementById('fileExtractMessage');
+      if (node) node.textContent = messages[index];
+    }, 1800);
+  }
+
+  function removeFileExtractOverlay() {
+    if (ui.fileExtractTimer) {
+      clearInterval(ui.fileExtractTimer);
+      ui.fileExtractTimer = null;
+    }
+    const overlay = document.getElementById('fileExtractOverlay');
+    if (overlay) overlay.remove();
+  }
+
+  function attachNewPage() {
+    const form = $('#newBankForm');
+    if (!form) return;
+
+    const aiPane = $('#aiPane');
+    const localPane = $('#localPane');
+    const filePane = $('#filePane');
+    const topicPrompt = $('#topicPrompt');
+    const materialInput = $('#materialInput');
+    const titleInput = $('#bankTitle');
+    const difficultyBlock = $('#difficultyBlock');
+    const generateBtn = $('#generateBtn');
+    const generateBtnLabel = $('#generateBtnLabel');
+    const generateBtnIcon = $('#generateBtnIcon');
+    const generateNoteText = $('#generateNoteText');
+    const fileEngineInput = $('#fileEngine');
+    const fileEngineHint = $('#fileEngineHint');
+    const courseFileInput = $('#courseFileInput');
+    const courseFileDrop = $('#courseFileDrop');
+    const fileDropTitle = $('#fileDropTitle');
+    const fileDropSub = $('#fileDropSub');
+    const fileCard = $('#fileCard');
+    const fileTypeBadge = $('#fileTypeBadge');
+    const fileCardName = $('#fileCardName');
+    const fileCardMeta = $('#fileCardMeta');
+    const removeCourseFileBtn = $('#removeCourseFileBtn');
+    const fileDetected = $('#fileDetected');
+    const fileCategory = $('#fileCategory');
+    const fileDetectedCourse = $('#fileDetectedCourse');
+    const fileDetectedReason = $('#fileDetectedReason');
+    const filePreview = $('#filePreview');
+    const filePreviewText = $('#filePreviewText');
+    const fileWarning = $('#fileWarning');
+    const courseNameInput = $('#courseName');
+    const tabs = $$('.mode-tab', form);
+    const fileBadgeLabels = {
+      pdf: 'PDF',
+      docx: 'DOCX',
+      doc: 'DOC',
+      pptx: 'PPTX',
+      txt: 'TXT',
+      md: 'MD',
+      markdown: 'MD',
+      html: 'HTML',
+      htm: 'HTML',
+    };
+    const fileSupportSummary = runtime.proxy
+      ? '支持 PDF、Word（DOCX / DOC）、PPTX、TXT、Markdown、HTML，单个文件不超过 30 MB'
+      : '支持 PDF、Word（DOCX）、PPTX、TXT、Markdown、HTML，单个文件不超过 30 MB';
+
+    let mode = 'ai';
+    let fileState = null;
+    let fileBusy = false;
+    let fileRequestId = 0;
+    let lastAutoTitle = '';
+
+    const fileEngine = () => (fileEngineInput && fileEngineInput.value === 'local' ? 'local' : 'ai');
+    const difficultyLabel = () => DIFFICULTY_META[$('#newDifficulty')?.value]?.label || DIFFICULTY_META.medium.label;
+    const currentFileCourse = () => courseNameInput?.value.trim() || fileState?.detected?.course || '综合课程';
+    const courseWasEdited = () =>
+      Boolean(fileState && courseNameInput && courseNameInput.value.trim() !== fileState.detected.course);
+    const currentFileTitle = () => titleInput.value.trim() || fileState?.detected?.suggestedTitle || '课程文件题库';
+
+    const updateFileEngineHint = () => {
+      if (!fileEngineHint) return;
+      if (fileEngine() === 'ai') {
+        const status = getAiStatus();
+        fileEngineHint.textContent = status.ready
+          ? 'AI 会参考初步识别结果，结合文件内容确定课程并出题；如果手动修改了课程名称，会以你的填写为准。'
+          : 'AI 接口尚未配置，生成时会提示；可以改用「本地出题」，或先到 AI 设置完成配置。';
+      } else {
+        fileEngineHint.textContent = '从文件中提取关键句和术语生成题目，完全离线，不消耗 AI 额度。';
+      }
+    };
+
+    const applyModeUi = () => {
+      const engine = fileEngine();
+      for (const tab of tabs) {
+        const active = tab.dataset.modeTab === mode;
+        tab.classList.toggle('is-active', active);
+        tab.setAttribute('aria-selected', String(active));
+      }
+      aiPane.classList.toggle('hidden', mode !== 'ai');
+      localPane.classList.toggle('hidden', mode !== 'local');
+      if (filePane) filePane.classList.toggle('hidden', mode !== 'file');
+      const showDifficulty = mode === 'ai' || (mode === 'file' && engine === 'ai');
+      difficultyBlock.classList.toggle('hidden', !showDifficulty);
+
+      if (mode === 'ai') {
+        generateBtnLabel.textContent = '生成题库';
+        if (generateBtnIcon) generateBtnIcon.setAttribute('href', '#ico-sparkles');
+        titleInput.placeholder = '不填则由 AI 自动命名';
+        generateNoteText.textContent = 'AI 请求只会发送给你配置的模型服务；生成的题目保存在本机。';
+      } else if (mode === 'local') {
+        generateBtnLabel.textContent = '从资料生成';
+        if (generateBtnIcon) generateBtnIcon.setAttribute('href', '#ico-file');
+        titleInput.placeholder = '不填则根据资料自动命名';
+        generateNoteText.textContent = '本地生成完全离线，不发送网络请求，也不消耗任何额度。';
+      } else {
+        const useAi = engine === 'ai';
+        generateBtnLabel.textContent = useAi ? 'AI 识别并出题' : '从文件生成题库';
+        if (generateBtnIcon) generateBtnIcon.setAttribute('href', useAi ? '#ico-sparkles' : '#ico-file');
+        titleInput.placeholder = '不填则根据文件自动命名';
+        generateNoteText.textContent = useAi
+          ? 'AI 只会收到文件提取出的文字，不会上传原始文件；生成的题目保存在本机。'
+          : '本地出题完全离线；生成的题目保存在本机。';
+      }
+      updateFileEngineHint();
+    };
+
+    const setMode = (nextMode) => {
+      mode = nextMode === 'local' || nextMode === 'file' ? nextMode : 'ai';
+      applyModeUi();
+      clearGenError();
+    };
+
+    const renderFileState = () => {
+      if (!fileState) {
+        fileCard?.classList.add('hidden');
+        fileDetected?.classList.add('hidden');
+        filePreview?.classList.add('hidden');
+        fileWarning?.classList.add('hidden');
+        if (fileDropTitle) fileDropTitle.textContent = '点击选择，或把课程文件拖到这里';
+        if (fileDropSub) {
+          fileDropSub.textContent = fileSupportSummary;
+        }
+        if (filePreviewText) filePreviewText.textContent = '';
+        if (fileWarning) fileWarning.textContent = '';
+        if (courseNameInput) courseNameInput.value = '';
+        if (courseFileDrop) courseFileDrop.classList.remove('has-file', 'is-dragover');
+        return;
+      }
+
+      const result = fileState.result;
+      const detected = fileState.detected;
+      const extension = Extractor.getExtension(fileState.file.name);
+      fileCard?.classList.remove('hidden');
+      if (fileTypeBadge) fileTypeBadge.textContent = fileBadgeLabels[extension] || 'FILE';
+      if (fileCardName) fileCardName.textContent = fileState.file.name;
+      if (fileCardMeta) {
+        fileCardMeta.textContent = Extractor.formatFileSummary(result) + (result.warnings?.length ? '（有提示）' : '');
+      }
+      if (fileDetected) {
+        fileDetected.classList.remove('hidden');
+        fileDetected.classList.toggle('is-low', detected.confidence === 'low');
+        fileDetected.classList.toggle('is-medium', detected.confidence === 'medium');
+      }
+      if (fileCategory) fileCategory.textContent = `${detected.category || '综合'} · 置信度 ${detected.confidenceLabel || '低'}`;
+      if (fileDetectedCourse) fileDetectedCourse.textContent = detected.course;
+      if (fileDetectedReason) fileDetectedReason.textContent = detected.reason;
+      filePreview?.classList.remove('hidden');
+      if (filePreviewText) {
+        const preview = result.text.slice(0, 1600);
+        filePreviewText.textContent = (preview + (result.text.length > 1600 ? '\n\n……（预览仅展示开头部分）' : '')).trim();
+      }
+      if (fileWarning) {
+        const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+        fileWarning.classList.toggle('hidden', !warnings.length);
+        fileWarning.textContent = warnings.join(' ');
+      }
+      if (fileDropTitle) fileDropTitle.textContent = '点击更换，或把新的课程文件拖到这里';
+      if (fileDropSub) fileDropSub.textContent = `当前文件：${fileState.file.name} · ${Extractor.formatBytes(fileState.file.size)}`;
+      if (courseNameInput) courseNameInput.value = detected.course;
+      if (courseFileDrop) courseFileDrop.classList.add('has-file');
+    };
+
+    const handleCourseFile = async (file) => {
+      if (!file || fileBusy) return;
+      if (!Extractor) {
+        showGenError('文件读取失败', '文件解析组件没有加载成功，请刷新页面后再试。');
+        return;
+      }
+      clearGenError();
+      try {
+        Extractor.validateFile(file);
+      } catch (error) {
+        showGenError('无法添加文件', error.userMessage || error.message || '无法添加这个文件。');
+        return;
+      }
+      if (Extractor.getExtension(file.name) === 'doc' && !runtime.proxy) {
+        showGenError(
+          '旧版 .doc 暂不可用',
+          '当前页面没有连接本地解析服务（GitHub Pages 等静态版属于这种情况）。请把文件另存为 .docx 或 PDF，或使用题炼本地完整版。',
+        );
+        return;
+      }
+
+      fileBusy = true;
+      const requestId = ++fileRequestId;
+      generateBtn.disabled = true;
+      showFileExtractOverlay(file.name);
+      try {
+        const result = await Extractor.extractFile(file);
+        if (requestId !== fileRequestId || !form.isConnected) return;
+        const detected = Extractor.recognizeCourse({
+          fileName: file.name,
+          text: result.text,
+          metadata: result.metadata,
+          metadataText: result.metadataText,
+        });
+        fileState = { file, result, detected };
+        if (!titleInput.value.trim() || titleInput.value.trim() === lastAutoTitle) {
+          titleInput.value = detected.suggestedTitle || '';
+        }
+        lastAutoTitle = detected.suggestedTitle || '';
+        renderFileState();
+      } catch (error) {
+        if (requestId === fileRequestId) {
+          showGenError('文件读取失败', error.userMessage || error.message || '无法读取这个文件。');
+        }
+      } finally {
+        removeFileExtractOverlay();
+        if (requestId === fileRequestId) {
+          fileBusy = false;
+          if (generateBtn.isConnected) generateBtn.disabled = ui.generating;
+        }
+      }
+    };
+
+    const composeFileDescription = (engine, course, count, diffLabel) => {
+      if (!fileState) return '';
+      const summary = Extractor.formatFileSummary(fileState.result);
+      const name = truncate(fileState.file.name, 54);
+      if (engine === 'ai') {
+        return `根据课程文件「${name}」识别为「${course}」，由 AI 生成。${summary}。难度：${diffLabel}，共 ${count} 题。`;
+      }
+      return `根据课程文件「${name}」识别为「${course}」生成。${summary}。共 ${count} 题；本地规则出题，建议对照原文核对。`;
+    };
+
+    for (const tab of tabs) {
+      tab.addEventListener('click', () => setMode(tab.dataset.modeTab));
+    }
+
+    for (const group of $$('.segmented', form)) {
+      const hidden = $(`#${group.dataset.target}`);
+      if (!hidden) continue;
+      for (const button of $$('.segment', group)) {
+        button.addEventListener('click', () => {
+          for (const other of $$('.segment', group)) other.classList.toggle('is-active', other === button);
+          hidden.value = button.dataset.value || '';
+          if (group.dataset.segment === 'engine') {
+            applyModeUi();
+            clearGenError();
+          }
+        });
+      }
+    }
+
+    for (const button of $$('[data-example-topic]', form)) {
+      button.addEventListener('click', () => {
+        const topic = button.dataset.exampleTopic || '';
+        topicPrompt.value = topic;
+        if (topic) {
+          titleInput.value = topic;
+          lastAutoTitle = topic;
+        }
+        clearGenError();
+        topicPrompt.focus();
+      });
+    }
+
+    for (const button of $$('[data-example-material]', form)) {
+      button.addEventListener('click', () => {
+        const key = button.dataset.exampleMaterial;
+        if (!key || !SAMPLE_MATERIALS[key]) return;
+        materialInput.value = SAMPLE_MATERIALS[key];
+        titleInput.value = SAMPLE_MATERIAL_TITLES[key] || '';
+        lastAutoTitle = titleInput.value.trim();
+        clearGenError();
+        materialInput.focus();
+      });
+    }
+
+    courseFileInput?.addEventListener('change', () => {
+      const file = courseFileInput.files?.[0];
+      courseFileInput.value = '';
+      if (file) handleCourseFile(file);
+    });
+
+    courseFileDrop?.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        courseFileInput?.click();
+      }
+    });
+
+    for (const eventName of ['dragenter', 'dragover']) {
+      courseFileDrop?.addEventListener(eventName, (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        courseFileDrop.classList.add('is-dragover');
+      });
+    }
+    courseFileDrop?.addEventListener('dragleave', (event) => {
+      if (!event.relatedTarget || !courseFileDrop.contains(event.relatedTarget)) {
+        courseFileDrop.classList.remove('is-dragover');
+      }
+    });
+    courseFileDrop?.addEventListener('drop', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      courseFileDrop.classList.remove('is-dragover');
+      const file = event.dataTransfer?.files?.[0];
+      if (file) handleCourseFile(file);
+    });
+
+    removeCourseFileBtn?.addEventListener('click', () => {
+      const titleWasAuto = Boolean(lastAutoTitle) && titleInput.value.trim() === lastAutoTitle;
+      fileState = null;
+      fileRequestId += 1;
+      if (titleWasAuto) titleInput.value = '';
+      lastAutoTitle = '';
+      renderFileState();
+      clearGenError();
+    });
+
+    form.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      clearGenError();
+      if (ui.generating || fileBusy) return;
+
+      const title = titleInput.value.trim();
+      const count = Math.max(1, Math.min(100, Number($('#newCount').value) || 10));
+      const difficulty = $('#newDifficulty').value || 'medium';
+      const types = $$('input[name="types"]:checked', form).map((input) => input.value);
+      if (!types.length) {
+        showGenError('还没有选择题型', '至少保留一种题型，才能生成题目。');
+        return;
+      }
+
+      const fromFile = mode === 'file';
+      const engine = fileEngine();
+
+      if (mode === 'local' || (fromFile && engine === 'local')) {
+        let materialText = '';
+        if (fromFile) {
+          if (!fileState) {
+            showGenError('还没有添加课程文件', '点击文件区域选择课程文件，或把文件拖进来。系统会先识别课程，再生成题目。');
+            return;
+          }
+          materialText = Extractor.condenseText(fileState.result.text, Extractor.LOCAL_MATERIAL_MAX);
+        } else {
+          materialText = materialInput.value.trim();
+          if (!materialText) {
+            showGenError('还没有粘贴资料', '把笔记、课文或知识点粘贴到「学习资料」中。内容越完整，生成的题目越准确。');
+            materialInput.focus();
+            return;
+          }
+        }
+
+        const generationTitle = fromFile ? currentFileTitle() : title;
+        let result;
+        try {
+          result = generateFromLocalMaterial({ material: materialText, count, types, title: generationTitle });
+        } catch (error) {
+          showGenError('生成失败', error.userMessage || error.message || '资料生成失败。');
+          return;
+        }
+        const finalTitle = fromFile ? (title || fileState.detected.suggestedTitle || result.title) : (title || result.title);
+        const finalSubject = fromFile ? currentFileCourse() : result.subject;
+        const finalDescription = fromFile
+          ? composeFileDescription('local', finalSubject, result.questions.length, '')
+          : result.description;
+        const bank = addGeneratedBank({
+          title: finalTitle,
+          subject: finalSubject,
+          description: finalDescription,
+          questions: result.questions,
+          kind: 'local',
+        });
+        navigate(`bank/${encodeURIComponent(bank.id)}`);
+        if (fromFile) {
+          const course = truncate(finalSubject, 24);
+          if (result.warning) {
+            toast(`已识别为「${course}」并生成 ${bank.questions.length} 道题（少于要求的 ${count} 道）`, 'info', 6500);
+          } else {
+            toast(`已识别为「${course}」并生成 ${bank.questions.length} 道题`, 'success');
+          }
+        } else if (result.warning) {
+          toast(`已生成 ${bank.questions.length} 道题，少于要求的 ${count} 道`, 'info', 6000);
+        } else {
+          toast(`已生成 ${bank.questions.length} 道题的题库`, 'success');
+        }
+        return;
+      }
+
+      let prompt = '';
+      let materialText = '';
+      let fileName = '';
+      let courseHint = '';
+      if (fromFile) {
+        if (!fileState) {
+          showGenError('还没有添加课程文件', '点击文件区域选择课程文件，或把文件拖进来。系统会先识别课程，再生成题目。');
+          return;
+        }
+        materialText = Extractor.condenseText(fileState.result.text, Extractor.AI_MATERIAL_MAX);
+        fileName = fileState.file.name;
+        courseHint = currentFileCourse();
+      } else {
+        prompt = topicPrompt.value.trim();
+        if (!prompt) {
+          showGenError('还没有输入题目或主题', '写下一道题、一个主题或一个知识点，AI 会围绕它生成题库。');
+          topicPrompt.focus();
+          return;
+        }
+      }
+
+      const status = getAiStatus();
+      if (!status.ready) {
+        showGenError('AI 接口还没有配置好', status.text, { settingsLink: true });
+        return;
+      }
+
+      ui.generating = true;
+      generateBtn.disabled = true;
+      clearToasts();
+      const controller = new AbortController();
+      ui.genAbort = controller;
+      showGenerationOverlay();
+
+      try {
+        const result = await AI.generateQuestionsWithAI({
+          prompt,
+          material: materialText,
+          fileName,
+          courseHint,
+          title: fromFile ? currentFileTitle() : title,
+          count,
+          types,
+          difficulty,
+          config: {
+            provider: settings.provider,
+            baseUrl: settings.baseUrl,
+            model: settings.model,
+            apiKey: settings.apiKey,
+          },
+          proxy: runtime.proxy,
+          signal: controller.signal,
+          onProgress: (progress) => updateGenerationProgress(progress.completed, progress.total),
+        });
+        removeGenerationOverlay();
+        const finalSubject = fromFile
+          ? courseWasEdited()
+            ? currentFileCourse()
+            : result.subject || currentFileCourse()
+          : result.subject;
+        const finalTitle = fromFile ? (title || fileState.detected.suggestedTitle || result.title) : result.title;
+        const finalDescription = fromFile
+          ? composeFileDescription('ai', finalSubject, result.questions.length, difficultyLabel())
+          : result.description;
+        const bank = addGeneratedBank({
+          title: finalTitle,
+          subject: finalSubject,
+          description: finalDescription,
+          questions: result.questions,
+          kind: 'ai',
+        });
+        navigate(`bank/${encodeURIComponent(bank.id)}`);
+        if (fromFile) {
+          const course = truncate(finalSubject, 24);
+          if (result.warning) {
+            toast(`已识别为「${course}」并生成 ${bank.questions.length} 道题（少于要求的 ${count} 道）`, 'info', 6500);
+          } else {
+            toast(`已识别为「${course}」并生成 ${bank.questions.length} 道题`, 'success');
+          }
+        } else if (result.warning) {
+          toast(`已生成 ${bank.questions.length} 道题（少于要求的 ${count} 道）`, 'info', 6500);
+        } else {
+          toast(`已生成 ${bank.questions.length} 道题的题库`, 'success');
+        }
+      } catch (error) {
+        removeGenerationOverlay();
+        if (error?.name === 'AbortError') {
+          toast('已取消生成', 'info');
+        } else {
+          const message = AI.humanizeAiError(error);
+          const settingsLink =
+            [401, 403, 404].includes(error?.status) ||
+            ['MISSING_BASE_URL', 'MISSING_MODEL', 'INVALID_BASE_URL', 'NETWORK_ERROR', 'PROXY_UNAVAILABLE'].includes(error?.code);
+          showGenError('生成失败', message, { settingsLink });
+        }
+      } finally {
+        ui.generating = false;
+        ui.genAbort = null;
+        if (generateBtn.isConnected) generateBtn.disabled = false;
+      }
+    });
+
+    setMode('ai');
+  }
+
+  // ============================================================
+  // 弹窗与确认
+  // ============================================================
+  function openModal(html) {
+    const root = $('#modalRoot');
+    if (!root) return;
+    root.innerHTML = html;
+    document.body.classList.add('modal-open');
+    const modal = root.querySelector('.modal');
+    if (modal) {
+      if (!modal.hasAttribute('tabindex')) modal.setAttribute('tabindex', '-1');
+      requestAnimationFrame(() => {
+        const target = modal.querySelector('[data-autofocus]') || modal;
+        target.focus({ preventScroll: true });
+      });
+    }
+  }
+
+  function closeModal() {
+    const root = $('#modalRoot');
+    if (root) root.innerHTML = '';
+    document.body.classList.remove('modal-open');
+    ui.confirmAction = null;
+  }
+
+  function openConfirm({
+    title,
+    descHtml = '',
+    confirmLabel = '确认',
+    cancelLabel = '取消',
+    tone = 'danger',
+    iconName = 'alert',
+    onConfirm,
+  }) {
+    ui.confirmAction = typeof onConfirm === 'function' ? onConfirm : null;
+    openModal(`
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" tabindex="-1">
+          <div class="confirm-icon ${tone === 'danger' ? '' : 'warn'}">${icon(iconName)}</div>
+          <h2 class="modal-title" id="confirmTitle">${esc(title)}</h2>
+          <div class="modal-desc">${descHtml}</div>
+          <div class="modal-actions">
+            <button class="btn btn-ghost" type="button" data-action="close-modal">${esc(cancelLabel)}</button>
+            <button class="btn ${tone === 'danger' ? 'btn-danger' : 'btn-primary'}" type="button" data-action="confirm-accept">${esc(confirmLabel)}</button>
+          </div>
+        </div>
+      </div>
+    `);
+  }
+
+  // ============================================================
+  // 备份
+  // ============================================================
+  function exportBackup() {
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+    const payload = {
+      app: '题炼',
+      version: APP_VERSION,
+      exportedAt: now.toISOString(),
+      banks: state.banks,
+      attempts: state.attempts,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `题炼备份-${stamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    toast('备份文件已导出（不包含 API Key）', 'success');
+  }
+
+  function importBackupFromData(raw) {
+    let clean;
+    try {
+      clean = sanitizeData(raw);
+    } catch (error) {
+      toast(`无法导入：${error.message}`, 'error', 6000);
+      return;
+    }
+    if (!clean.banks.length && !clean.attempts.length) {
+      toast('这个备份里没有题库或答题记录。', 'info');
+      return;
+    }
+    openConfirm({
+      title: '导入备份',
+      descHtml: `
+        <p>将用备份中的 <strong>${clean.banks.length}</strong> 个题库、<strong>${clean.attempts.length}</strong> 次答题记录替换当前内容。</p>
+        <p>AI 接口设置不会被修改，但当前题库和成绩会被覆盖。此操作无法撤销。</p>
+      `,
+      confirmLabel: '覆盖并导入',
+      tone: 'primary',
+      iconName: 'upload',
+      onConfirm: () => {
+        state = clean;
+        persistState();
+        updateChrome();
+        navigate('home');
+        toast(`已导入 ${clean.banks.length} 个题库、${clean.attempts.length} 次练习记录`, 'success', 4500);
+      },
+    });
+  }
+
+  async function importBackupFile(file) {
+    if (!file) return;
+    if (file.size > 12 * 1024 * 1024) {
+      toast('备份文件太大（超过 12 MB），请确认文件是否正确。', 'error', 5000);
+      return;
+    }
+    let raw;
+    try {
+      raw = JSON.parse(await file.text());
+    } catch {
+      toast('导入失败：文件不是有效的 JSON 备份。', 'error', 5000);
+      return;
+    }
+    importBackupFromData(raw);
+  }
+
+  // ============================================================
+  // AI 设置
+  // ============================================================
+  function modeNoteHtml() {
+    if (runtime.proxy) {
+      return `
+        <div class="mode-note">
+          ${icon('shield')}
+          <div>本地服务已连接。AI 请求会由本机服务转发，避开浏览器跨域限制；API Key 只会随请求发送给你填写的模型服务。</div>
+        </div>
+      `;
+    }
+    if (runtime.fileMode) {
+      return `
+        <div class="mode-note is-file">
+          ${icon('wifi-off')}
+          <div>当前直接打开了 index.html，属于文件直连模式。浏览器可能拦截跨域请求；如果测试连接失败，请关闭本页，双击「启动题炼.bat」后再使用 AI 出题。</div>
+        </div>
+      `;
+    }
+    return `
+      <div class="mode-note is-file">
+        ${icon('wifi-off')}
+        <div>当前页面没有连接题炼本地服务（GitHub Pages 等静态版属于这种情况，或本地服务未运行）。AI 请求会从浏览器直接发出；若服务商不允许跨域，请改用题炼本地完整版。</div>
+      </div>
+    `;
+  }
+
+  function privacyItem(iconName, text) {
+    return `<div class="privacy-item">${icon(iconName)}<div>${text}</div></div>`;
+  }
+
+  function renderSettingsPage() {
+    const provider = providerConfig(settings.provider);
+    const head = renderPageHead({
+      eyebrow: `${icon('settings')} 设置`,
+      title: '把 AI 接进来，把数据留在这里。',
+      desc: '配置一个 OpenAI 兼容的模型接口。题库、错题和成绩始终保存在当前浏览器，不会上传到题炼的服务器。',
+    });
+
+    const providerOptions = Object.entries(PROVIDERS)
+      .map(
+        ([key, item]) =>
+          `<option value="${esc(key)}" ${key === settings.provider ? 'selected' : ''}>${esc(item.label)}</option>`,
+      )
+      .join('');
+
+    const aiCard = `
+      <section class="settings-card">
+        <div class="settings-card-head">
+          <span class="settings-icon">${icon('key')}</span>
+          <h2 class="settings-card-title">AI 接口</h2>
+        </div>
+        <p class="settings-card-desc">题炼不内置任何密钥，也不代管你的账号。填写自己的接口后，就可以围绕一道题或一个主题生成题库。</p>
+        ${modeNoteHtml()}
+        <form class="settings-form" id="settingsForm" novalidate>
+          <div class="field">
+            <label class="field-label" for="providerSelect">服务商</label>
+            <select class="field-select" id="providerSelect" name="provider">${providerOptions}</select>
+            <p class="field-hint" id="providerMetaHint">切换服务商会自动填入默认 Base URL 和模型，你仍然可以手动修改。</p>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label class="field-label" for="baseUrlInput">Base URL</label>
+              <input class="field-input" id="baseUrlInput" name="baseUrl" type="url" value="${esc(settings.baseUrl)}" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false">
+              <p class="field-hint">填写到 /v1 即可，也可以直接填写完整的 /chat/completions 地址。</p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="modelInput">模型</label>
+              <input class="field-input" id="modelInput" name="model" type="text" value="${esc(settings.model)}" placeholder="例如 deepseek-chat" autocomplete="off" spellcheck="false">
+              <p class="field-hint">以服务商控制台当前可用的模型名为准。</p>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="apiKeyInput">API Key <small id="apiKeyRequirement">${provider.needsKey ? '必填' : '可留空'}</small></label>
+            <div class="input-with-action">
+              <input class="field-input" id="apiKeyInput" name="apiKey" type="password" value="${esc(settings.apiKey)}" placeholder="${provider.needsKey ? '粘贴你的 API Key' : '此服务可以留空'}" autocomplete="off" spellcheck="false">
+              <button class="input-action" type="button" id="toggleKeyBtn" aria-label="显示 API Key">${icon('eye')}</button>
+            </div>
+            <p class="field-hint" id="providerKeyHint">${providerKeyHintHtml(settings.provider)}</p>
+          </div>
+          <div class="test-result" id="testResult" role="status"></div>
+          <div class="settings-actions">
+            <span class="field-hint">密钥只保存在当前浏览器，不会写入导出的备份文件。</span>
+            <button class="btn btn-ghost" type="button" id="testAiBtn">${icon('zap')}测试连接</button>
+            <button class="btn btn-primary" type="submit">${icon('save')}保存设置</button>
+          </div>
+        </form>
+      </section>
+    `;
+
+    const dataCard = `
+      <section class="settings-card">
+        <div class="settings-card-head">
+          <span class="settings-icon gold">${icon('upload')}</span>
+          <h2 class="settings-card-title">数据与备份</h2>
+        </div>
+        <p class="settings-card-desc">所有题库与答题记录都保存在当前浏览器的 localStorage 中，并按网址和端口隔离。清理浏览器数据、更换浏览器或端口，都可能让题库消失。</p>
+        <div class="data-actions">
+          <button class="data-action" type="button" data-action="export-data">
+            <strong>${icon('download')}导出备份</strong>
+            <small>把题库和答题记录保存为 JSON 文件，方便留档或换设备。</small>
+          </button>
+          <button class="data-action" type="button" data-action="trigger-import">
+            <strong>${icon('upload')}导入备份</strong>
+            <small>用备份文件替换当前内容；AI 设置不会被修改。</small>
+          </button>
+        </div>
+        <input class="hidden" id="importFile" type="file" accept=".json,application/json">
+        <div class="mode-note">
+          ${icon('info')}
+          <div>备份包含题库、答题记录和错题状态，不包含 API Key，也不包含 AI 接口设置。</div>
+        </div>
+      </section>
+    `;
+
+    const dangerCard = `
+      <section class="settings-card danger-zone">
+        <div class="settings-card-head">
+          <span class="settings-icon">${icon('trash')}</span>
+          <h2 class="settings-card-title">清空数据</h2>
+        </div>
+        <p class="settings-card-desc">只清理学习记录，题库仍会保留；如果连题库也要删除，请到「我的题库」中逐个删除。</p>
+        <div class="danger-row">
+          <div>
+            <strong>清空所有答题记录</strong>
+            <small>会删除练习次数、正确率、错题本状态和趋势数据。</small>
+          </div>
+          <button class="btn btn-danger-ghost btn-sm" type="button" data-action="reset-stats">清空记录</button>
+        </div>
+      </section>
+    `;
+
+    const privacyCard = `
+      <section class="settings-card privacy-card">
+        <div class="settings-card-head">
+          <span class="settings-icon">${icon('shield')}</span>
+          <h2 class="settings-card-title">你的数据，留在你这里</h2>
+        </div>
+        <p class="settings-card-desc">题炼没有账号系统，也没有云端同步。它只是一个运行在浏览器里的本地工具。</p>
+        <div class="privacy-list">
+          ${privacyItem('library', '题库、答题记录与错题本保存在当前浏览器中。')}
+          ${privacyItem('sparkles', '使用 AI 出题时，输入内容和提示词会发送给你配置的模型服务，由该服务按它的隐私政策处理。')}
+          ${privacyItem('key', 'API Key 只保存在这个浏览器里，也不会出现在导出的备份文件中。')}
+          ${privacyItem('download', '换电脑、换浏览器或清理站点数据前，请先导出备份。')}
+        </div>
+      </section>
+    `;
+
+    const modelCard = `
+      <section class="side-card">
+        <div class="side-card-title">${icon('sparkles')} 怎么选模型</div>
+        <div class="side-tip"><span>${icon('zap')}</span><div><strong>想要开箱即用：</strong>DeepSeek、通义千问等中文模型对命题指令的遵循度通常更好。</div></div>
+        <div class="side-tip"><span>${icon('shield')}</span><div><strong>想完全本地化：</strong>使用 Ollama 预设，需要本机已经安装并运行对应模型。</div></div>
+        <div class="side-tip"><span>${icon('target')}</span><div><strong>遇到格式错误：</strong>优先换一个指令遵循能力更强的模型，或减少一次生成的题目数量。</div></div>
+      </section>
+    `;
+
+    return `
+      ${head}
+      <div class="settings-layout">
+        <div>
+          ${aiCard}
+          ${dataCard}
+          ${dangerCard}
+        </div>
+        <div class="side-stack">
+          ${privacyCard}
+          ${modelCard}
+        </div>
+      </div>
+    `;
+  }
+
+  function showSettingsResult(type, html) {
+    const box = $('#testResult');
+    if (!box) return;
+    const iconName = type === 'success' ? 'circle-check' : type === 'error' ? 'alert' : type === 'loading' ? 'timer' : 'info';
+    box.className = `test-result show ${type}`;
+    box.innerHTML = `${icon(iconName)}<div>${html}</div>`;
+  }
+
+  function clearSettingsResult() {
+    const box = $('#testResult');
+    if (!box) return;
+    box.className = 'test-result';
+    box.innerHTML = '';
+  }
+
+  function validateSettingsForm() {
+    const providerKey = $('#providerSelect')?.value || settings.provider;
+    const provider = providerConfig(providerKey);
+    const baseUrl = ($('#baseUrlInput')?.value || '').trim();
+    const model = ($('#modelInput')?.value || '').trim();
+    const apiKey = ($('#apiKeyInput')?.value || '').trim();
+    if (!baseUrl) {
+      return { ok: false, message: '请填写 Base URL。', focus: $('#baseUrlInput') };
+    }
+    if (!/^https?:\/\//i.test(baseUrl)) {
+      return { ok: false, message: 'Base URL 需要以 http:// 或 https:// 开头。', focus: $('#baseUrlInput') };
+    }
+    if (!model) {
+      return { ok: false, message: '请填写要使用的模型名称。', focus: $('#modelInput') };
+    }
+    if (provider.needsKey && !apiKey) {
+      return { ok: false, message: `${provider.label} 需要 API Key，请粘贴你的密钥。`, focus: $('#apiKeyInput') };
+    }
+    return { ok: true, config: { provider: providerKey, baseUrl, model, apiKey } };
+  }
+
+  function attachSettingsPage() {
+    const form = $('#settingsForm');
+    if (!form) return;
+    const providerSelect = $('#providerSelect');
+    const baseUrlInput = $('#baseUrlInput');
+    const modelInput = $('#modelInput');
+    const apiKeyInput = $('#apiKeyInput');
+    const apiKeyRequirement = $('#apiKeyRequirement');
+    const providerHint = $('#providerMetaHint');
+    const providerKeyHint = $('#providerKeyHint');
+    const toggleKeyBtn = $('#toggleKeyBtn');
+    const testBtn = $('#testAiBtn');
+    const importFile = $('#importFile');
+
+    const syncProviderUi = (resetFields = true) => {
+      const key = providerSelect.value;
+      const provider = providerConfig(key);
+      if (resetFields) {
+        if (key === 'custom') {
+          baseUrlInput.value = '';
+          modelInput.value = '';
+        } else {
+          baseUrlInput.value = provider.baseUrl;
+          modelInput.value = provider.model;
+        }
+      }
+      apiKeyRequirement.textContent = provider.needsKey ? '必填' : '可留空';
+      apiKeyInput.placeholder = provider.needsKey ? '粘贴你的 API Key' : '此服务可以留空';
+      providerKeyHint.innerHTML = providerKeyHintHtml(key);
+      providerHint.textContent =
+        key === 'custom'
+          ? '请填写兼容 OpenAI Chat Completions 的 Base URL 和模型名；地址可以写到 /chat/completions。'
+          : `${provider.label} 的默认地址已填好，你仍然可以手动修改。`;
+      clearSettingsResult();
+    };
+
+    providerSelect.addEventListener('change', () => syncProviderUi(true));
+
+    toggleKeyBtn.addEventListener('click', () => {
+      const showing = apiKeyInput.type === 'text';
+      apiKeyInput.type = showing ? 'password' : 'text';
+      toggleKeyBtn.innerHTML = icon(showing ? 'eye' : 'eye-off');
+      toggleKeyBtn.setAttribute('aria-label', showing ? '显示 API Key' : '隐藏 API Key');
+    });
+
+    form.addEventListener('input', () => clearSettingsResult());
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const parsed = validateSettingsForm();
+      if (!parsed.ok) {
+        showSettingsResult('error', esc(parsed.message));
+        parsed.focus?.focus();
+        return;
+      }
+      const previous = settings;
+      settings = { ...settings, ...parsed.config };
+      if (!persistSettings()) {
+        settings = previous;
+        showSettingsResult('error', '保存失败：浏览器本地存储不可用。');
+        return;
+      }
+      showSettingsResult('success', '设置已保存。现在可以到「新建题库」里使用 AI 出题了。');
+      toast('AI 设置已保存', 'success');
+    });
+
+    testBtn.addEventListener('click', async () => {
+      const parsed = validateSettingsForm();
+      if (!parsed.ok) {
+        showSettingsResult('error', esc(parsed.message));
+        parsed.focus?.focus();
+        return;
+      }
+      const original = testBtn.innerHTML;
+      testBtn.disabled = true;
+      testBtn.innerHTML = `${icon('timer')}正在测试…`;
+      showSettingsResult('loading', '正在连接模型服务，请稍候…');
+      try {
+        const result = await AI.testConnection({ config: parsed.config, proxy: runtime.proxy });
+        showSettingsResult(
+          'success',
+          `连接成功。模型返回：「${esc(truncate(result.content, 60))}」<br>记得点击「保存设置」让它生效。`,
+        );
+      } catch (error) {
+        showSettingsResult('error', esc(AI.humanizeAiError(error)));
+      } finally {
+        testBtn.disabled = false;
+        testBtn.innerHTML = original;
+      }
+    });
+
+    if (importFile) {
+      importFile.addEventListener('change', async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        await importBackupFile(file);
+      });
+    }
+  }
+
+  function openResetStatsConfirm() {
+    if (!state.attempts.length) {
+      toast('还没有答题记录可以清空。', 'info');
+      return;
+    }
+    openConfirm({
+      title: '清空所有答题记录？',
+      descHtml: '<p>这会删除全部练习次数、正确率、错题本状态和趋势数据，题库本身会保留。</p><p>删除后无法恢复；如果还想保留历史，可以先导出备份。</p>',
+      confirmLabel: '清空记录',
+      tone: 'danger',
+      iconName: 'trash',
+      onConfirm: () => {
+        state.attempts = [];
+        persistState();
+        updateChrome();
+        renderRoute({ keepScroll: true });
+        toast('答题记录已清空', 'success');
+      },
+    });
+  }
+
+  // ============================================================
+  // 数据统计
+  // ============================================================
+  function trendChartSvg(daily) {
+    const total = daily.reduce((sum, day) => sum + day.total, 0);
+    if (!total) {
+      return '<div class="chart-empty">最近 7 天还没有练习记录。完成一次测验后，这里会出现趋势。</div>';
+    }
+    const width = 660;
+    const height = 244;
+    const left = 42;
+    const right = 14;
+    const top = 22;
+    const bottom = 48;
+    const plotWidth = width - left - right;
+    const plotHeight = height - top - bottom;
+    const maxCount = Math.max(1, ...daily.map((day) => day.total));
+    const step = plotWidth / daily.length;
+    const barWidth = Math.min(24, step * 0.34);
+    const parts = [];
+
+    for (const ratio of [0, 0.5, 1]) {
+      const y = top + plotHeight * (1 - ratio);
+      parts.push(`<line class="trend-grid-line" x1="${left}" y1="${y.toFixed(1)}" x2="${width - right}" y2="${y.toFixed(1)}"/>`);
+      parts.push(`<text class="trend-axis-text" x="${left - 8}" y="${(y + 3).toFixed(1)}" text-anchor="end">${Math.round(ratio * 100)}%</text>`);
+    }
+
+    const points = [];
+    daily.forEach((day, index) => {
+      const centerX = left + step * (index + 0.5);
+      const barHeight = day.total ? (day.total / maxCount) * plotHeight : 0;
+      const barY = top + plotHeight - barHeight;
+      if (day.total) {
+        parts.push(
+          `<rect class="trend-bar${index === daily.length - 1 ? ' today' : ''}" x="${(centerX - barWidth / 2).toFixed(1)}" y="${barY.toFixed(1)}" width="${barWidth.toFixed(1)}" height="${Math.max(2, barHeight).toFixed(1)}" rx="6"><title>${day.label}：答 ${day.total} 题，正确率 ${day.accuracy === null ? '—' : formatPercent(day.accuracy)}</title></rect>`,
+        );
+        parts.push(
+          `<text class="trend-axis-text" x="${centerX.toFixed(1)}" y="${Math.max(top + 9, barY - 6).toFixed(1)}" text-anchor="middle">${day.total}</text>`,
+        );
+      }
+      parts.push(`<text class="trend-axis-text" x="${centerX.toFixed(1)}" y="${(height - 26).toFixed(1)}" text-anchor="middle">${day.label}</text>`);
+      parts.push(`<text class="trend-axis-text" x="${centerX.toFixed(1)}" y="${(height - 10).toFixed(1)}" text-anchor="middle" opacity=".72">${day.dateLabel}</text>`);
+      if (day.accuracy !== null) {
+        points.push({
+          index,
+          x: centerX,
+          y: top + (1 - day.accuracy) * plotHeight,
+          day,
+        });
+      }
+    });
+
+    let linePath = '';
+    let previousIndex = -2;
+    for (const point of points) {
+      const command = point.index === previousIndex + 1 ? 'L' : 'M';
+      linePath += `${command}${point.x.toFixed(1)},${point.y.toFixed(1)} `;
+      previousIndex = point.index;
+    }
+    if (linePath) parts.push(`<path class="trend-line" d="${linePath.trim()}"/>`);
+    for (const point of points) {
+      parts.push(
+        `<circle class="trend-dot" cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="4"><title>${point.day.label}正确率：${formatPercent(point.day.accuracy)}</title></circle>`,
+      );
+    }
+
+    return `
+      <div class="trend-wrap">
+        <svg class="trend-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="近 7 天答题量与正确率趋势">
+          ${parts.join('')}
+        </svg>
+      </div>
+    `;
+  }
+
+  function typeBarsHtml(typeStats) {
+    return TYPE_ORDER.map((type) => {
+      const stat = typeStats[type];
+      const accuracy = stat.total ? stat.correct / stat.total : null;
+      const width = accuracy === null ? 0 : Math.round(accuracy * 100);
+      const meta = TYPE_META[type];
+      return `
+        <div class="type-bar-row">
+          <div class="type-bar-head">
+            <span class="type-bar-name">${questionTypeBadge(type)}</span>
+            <span class="type-bar-value">${formatPercent(accuracy)}<small>${stat.total ? `${stat.total} 题次` : '暂无记录'}</small></span>
+          </div>
+          <div class="type-bar-track"><div class="type-bar-fill ${meta.barClass}" style="width:${width}%"></div></div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderStatsPage() {
+    const stats = getGlobalStats();
+    const head = renderPageHead({
+      eyebrow: `${icon('chart')} 数据统计`,
+      title: '数据统计',
+      desc: '用数据找到最值得花时间的那道题。正确率、错误率与趋势都来自你的每一次真实作答。',
+    });
+
+    if (!stats.attempts) {
+      const action = state.banks.length
+        ? `<a class="btn btn-primary" href="#/banks">${icon('play')}去题库开始练习</a>`
+        : `<a class="btn btn-primary" href="#/new">${icon('plus')}新建题库</a>`;
+      return `${head}${emptyStateHtml({
+        iconName: 'chart',
+        title: '还没有学习数据',
+        text: '完成一次测验后，这里会生成你的专属学习报告：错误率趋势、题型表现和最需要巩固的题目。',
+        action,
+      })}`;
+    }
+
+    const duration = durationParts(stats.durationSec);
+    const statCards = `
+      <div class="stat-grid">
+        ${statCardHtml({
+          label: '累计答题',
+          value: stats.total,
+          unit: '题',
+          note: `${stats.attempts} 次练习`,
+          iconName: 'circle-check',
+          tone: 'accent',
+        })}
+        ${statCardHtml({
+          label: '综合正确率',
+          value: formatPercent(stats.accuracy),
+          note: `错误率 ${formatPercent(stats.errorRate)}`,
+          iconName: 'target',
+          tone: 'gold',
+        })}
+        ${statCardHtml({
+          label: '累计学习',
+          value: duration.value,
+          unit: duration.unit,
+          note: '按答题计时累计',
+          iconName: 'clock',
+        })}
+        ${statCardHtml({
+          label: '已练题目',
+          value: stats.practicedQuestions,
+          unit: '道',
+          note: `覆盖 ${stats.practicedBanks} 个题库`,
+          iconName: 'layers',
+          tone: 'red',
+        })}
+      </div>
+    `;
+
+    const daily = getDailyStats(7);
+    const typeBars = typeBarsHtml(getTypeStats());
+    const trendCard = `
+      <div class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">近 7 天学习趋势</div>
+            <div class="chart-sub">柱状是答题量，折线是正确率；今天也包含在内。</div>
+          </div>
+          <div class="chart-legend">
+            <span class="legend-item"><i class="legend-swatch"></i>答题数</span>
+            <span class="legend-item"><i class="legend-swatch line"></i>正确率</span>
+          </div>
+        </div>
+        ${trendChartSvg(daily)}
+      </div>
+    `;
+
+    const typeCard = `
+      <div class="chart-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">题型正确率</div>
+            <div class="chart-sub">看看自己在哪种题型上最容易丢分。</div>
+          </div>
+        </div>
+        <div class="type-bars">${typeBars}</div>
+        <div class="stats-note">未作答的题目也会计入错误率，因此它不会“美化”你的成绩。</div>
+      </div>
+    `;
+
+    const bankPerformance = state.banks
+      .map((bank) => ({ bank, stats: getBankStats(bank.id) }))
+      .filter((item) => item.stats.attempts > 0)
+      .sort((a, b) => b.stats.errorRate - a.stats.errorRate || b.stats.attempts - a.stats.attempts);
+
+    const rows = bankPerformance
+      .map(({ bank, stats: bankStats }) => {
+        const tone = bankStats.errorRate > 0.4 ? 'bad' : bankStats.errorRate < 0.2 ? 'good' : '';
+        return `
+          <tr>
+            <td><a class="perf-bank" href="#/bank/${encodeURIComponent(bank.id)}">${esc(bank.title)}</a></td>
+            <td>${bankStats.attempts}</td>
+            <td>${bankStats.total} / ${bankStats.correct}</td>
+            <td>${formatPercent(bankStats.accuracy)}</td>
+            <td><span class="perf-rate ${tone}">${formatPercent(bankStats.errorRate)}</span></td>
+            <td><a class="perf-link" href="#/bank/${encodeURIComponent(bank.id)}">去巩固</a></td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const performanceCard = `
+      <div class="chart-card stats-wide-card">
+        <div class="chart-head">
+          <div>
+            <div class="chart-title">题库表现</div>
+            <div class="chart-sub">按错误率从高到低排列；优先处理排在前面的题库。</div>
+          </div>
+        </div>
+        ${
+          rows
+            ? `<div class="perf-table-wrap"><table class="perf-table">
+                <thead><tr><th>题库</th><th>练习次数</th><th>答题 / 答对</th><th>正确率</th><th>错误率</th><th>操作</th></tr></thead>
+                <tbody>${rows}</tbody>
+              </table></div>`
+            : '<p class="field-hint">目前还没有可以按题库汇总的记录。</p>'
+        }
+      </div>
+    `;
+
+    const weakCard = `
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">${icon('target')}最需要巩固</div>
+            <div class="panel-sub">按错误率排序，点击进入对应题库。</div>
+          </div>
+          <a class="section-link" href="#/wrong">错题本 ${icon('arrow-right')}</a>
+        </div>
+        ${weakListHtml(getWeakQuestionItems(5))}
+      </div>
+    `;
+
+    const recentCard = `
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="panel-title">${icon('clock')}最近练习</div>
+            <div class="panel-sub">最近 8 次练习的成绩。</div>
+          </div>
+        </div>
+        ${recentAttemptsHtml(getRecentAttempts(8))}
+      </div>
+    `;
+
+    return `
+      ${head}
+      ${statCards}
+      <div class="chart-grid">
+        ${trendCard}
+        ${typeCard}
+      </div>
+      ${performanceCard}
+      <div class="dash-grid">
+        ${weakCard}
+        ${recentCard}
+      </div>
+    `;
+  }
+
+  // ============================================================
+  // 测验配置、重命名、删除
+  // ============================================================
+  function openQuizConfig(bankId, options = {}) {
+    const bank = findBank(bankId);
+    if (!bank) {
+      toast('题库不存在，可能已经被删除。', 'error');
+      return;
+    }
+    const total = bank.questions.length;
+    if (!total) {
+      toast('这个题库里还没有题目。', 'info');
+      return;
+    }
+    const wrongIds = getWrongIds(bank.id);
+    let initialSource = options.source || 'all';
+    if (initialSource === 'wrong' && !wrongIds.length) {
+      toast('这个题库目前没有错题，先做一次练习吧。', 'info');
+      initialSource = 'all';
+    }
+    if (initialSource === 'random' && total < 2) initialSource = 'all';
+    const randomDefault = clamp(10, 1, total);
+    const allChecked = initialSource === 'all';
+    const randomChecked = initialSource === 'random';
+    const wrongChecked = initialSource === 'wrong';
+
+    const randomOption =
+      total > 1
+        ? `
+          <label class="radio-card">
+            <input type="radio" name="range" value="random" ${randomChecked ? 'checked' : ''}>
+            <span class="radio-mark"></span>
+            <span class="radio-copy">
+              <strong>随机抽题</strong>
+              <small>从全部题目中随机抽取</small>
+              <span class="radio-inline-input">抽 <input type="number" name="randomCount" min="1" max="${total}" value="${randomDefault}" inputmode="numeric" aria-label="随机抽题数量"> 题</span>
+            </span>
+          </label>
+        `
+        : '';
+    const wrongOption = wrongIds.length
+      ? `
+        <label class="radio-card">
+          <input type="radio" name="range" value="wrong" ${wrongChecked ? 'checked' : ''}>
+          <span class="radio-mark"></span>
+          <span class="radio-copy">
+            <strong>只练错题</strong>
+            <small>最近一次作答仍错误的 ${wrongIds.length} 道题</small>
+          </span>
+        </label>
+      `
+      : '';
+
+    openModal(`
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="quizConfigTitle" tabindex="-1">
+          <div class="modal-head">
+            <div>
+              <div class="modal-kicker">开始测验</div>
+              <h2 class="modal-title" id="quizConfigTitle">准备开始</h2>
+              <p class="modal-desc">选择本次要练的题目范围，再决定答题方式。</p>
+            </div>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">${icon('x')}</button>
+          </div>
+          <form id="quizConfigForm" class="modal-body">
+            <div class="modal-bank-name">${icon('library')}<span>${esc(bank.title)}</span></div>
+            <div class="quiz-options-title">练习范围</div>
+            <div class="radio-group">
+              <label class="radio-card">
+                <input type="radio" name="range" value="all" ${allChecked ? 'checked' : ''}>
+                <span class="radio-mark"></span>
+                <span class="radio-copy">
+                  <strong>全部题目</strong>
+                  <small>共 ${total} 题，完整过一遍</small>
+                </span>
+              </label>
+              ${randomOption}
+              ${wrongOption}
+            </div>
+            <div class="quiz-options-title">答题模式</div>
+            <div class="radio-group two-col">
+              <label class="radio-card">
+                <input type="radio" name="mode" value="practice" checked>
+                <span class="radio-mark"></span>
+                <span class="radio-copy">
+                  <strong>练习模式</strong>
+                  <small>每题提交后立即显示答案与解析，适合边做边学。</small>
+                </span>
+              </label>
+              <label class="radio-card">
+                <input type="radio" name="mode" value="exam">
+                <span class="radio-mark"></span>
+                <span class="radio-copy">
+                  <strong>考试模式</strong>
+                  <small>全部答完后统一交卷，可自由跳题，适合模拟测试。</small>
+                </span>
+              </label>
+            </div>
+            <label class="switch-row">
+              <span class="switch-copy">
+                <strong>打乱题目顺序</strong>
+                <small>每次练习换一个顺序，减少靠位置记忆。</small>
+              </span>
+              <span class="switch">
+                <input type="checkbox" name="shuffle" checked>
+                <span class="switch-track"></span>
+              </span>
+            </label>
+            <div class="modal-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">开始答题 ${icon('arrow-right')}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `);
+
+    const form = $('#quizConfigForm');
+    if (!form) return;
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const data = new FormData(form);
+      const range = String(data.get('range') || 'all');
+      const allIds = bank.questions.map((question) => question.id);
+      let ids = [];
+      if (range === 'random') {
+        const count = Number(data.get('randomCount'));
+        if (!Number.isInteger(count) || count < 1 || count > total) {
+          toast(`请输入 1 到 ${total} 之间的整数。`, 'error');
+          const input = form.querySelector('input[name="randomCount"]');
+          input?.focus();
+          input?.select?.();
+          return;
+        }
+        ids = shuffleList(allIds).slice(0, count);
+      } else if (range === 'wrong') {
+        ids = wrongIds.slice();
+      } else {
+        ids = allIds;
+      }
+      if (!ids.length) {
+        toast('没有可练习的题目。', 'info');
+        return;
+      }
+      const mode = data.get('mode') === 'exam' ? 'exam' : 'practice';
+      const shuffle = data.get('shuffle') === 'on';
+      if (shuffle) ids = shuffleList(ids);
+      closeModal();
+      startQuiz({
+        bankId: bank.id,
+        questionIds: ids,
+        mode,
+        config: { source: range, mode, shuffle },
+      });
+    });
+  }
+
+  function openRenameBank(bankId) {
+    const bank = findBank(bankId);
+    if (!bank) return;
+    openModal(`
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="renameBankTitle" tabindex="-1">
+          <div class="modal-head">
+            <div>
+              <div class="modal-kicker">编辑</div>
+              <h2 class="modal-title" id="renameBankTitle">重命名题库</h2>
+              <p class="modal-desc">换一个更容易记住的名字。</p>
+            </div>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">${icon('x')}</button>
+          </div>
+          <form id="renameBankForm" class="modal-body">
+            <div class="field">
+              <label class="field-label" for="renameBankInput">题库名称</label>
+              <input class="field-input" id="renameBankInput" name="title" type="text" maxlength="80" value="${esc(bank.title)}" data-autofocus autocomplete="off" required>
+            </div>
+            <div class="modal-actions">
+              <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+              <button class="btn btn-primary" type="submit">${icon('save')}保存</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `);
+    const input = $('#renameBankInput');
+    if (input) {
+      input.focus();
+      input.select();
+    }
+    const form = $('#renameBankForm');
+    if (!form) return;
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const title = input?.value.trim() || '';
+      if (!title) {
+        toast('题库名称不能为空。', 'error');
+        input?.focus();
+        return;
+      }
+      bank.title = truncate(title, 80);
+      bank.updatedAt = new Date().toISOString();
+      persistState();
+      closeModal();
+      renderRoute({ keepScroll: true });
+      toast('已重命名题库', 'success');
+    });
+  }
+
+  function openDeleteBank(bankId) {
+    const bank = findBank(bankId);
+    if (!bank) return;
+    const recordCount = state.attempts.filter((attempt) => attempt.bankId === bankId).length;
+    openConfirm({
+      title: '删除这个题库？',
+      descHtml: `<p>将删除「<strong>${esc(bank.title)}</strong>」、它的 ${bank.questions.length} 道题${recordCount ? `，以及 ${recordCount} 条答题记录` : ''}。</p><p>删除后无法恢复。如果还想保留这些内容，可以先导出备份。</p>`,
+      confirmLabel: '删除题库',
+      tone: 'danger',
+      iconName: 'trash',
+      onConfirm: () => {
+        state.banks = state.banks.filter((item) => item.id !== bankId);
+        state.attempts = state.attempts.filter((attempt) => attempt.bankId !== bankId);
+        persistState();
+        updateChrome();
+        navigate('banks');
+        toast('题库已删除', 'success');
+      },
+    });
+  }
+
+  // ============================================================
+  // 答题引擎
+  // ============================================================
+  function getQuizQuestions() {
+    const quiz = ui.quiz;
+    if (!quiz) return [];
+    const bank = findBank(quiz.bankId);
+    if (!bank) return [];
+    return quiz.questionIds.map((id) => findQuestion(bank, id)).filter(Boolean);
+  }
+
+  function getCurrentQuizQuestion() {
+    const quiz = ui.quiz;
+    if (!quiz) return null;
+    const questions = getQuizQuestions();
+    return questions[quiz.index] || null;
+  }
+
+  function teardownQuiz() {
+    if (ui.quiz?.timerId) clearInterval(ui.quiz.timerId);
+    const root = $('#quizRoot');
+    if (root) root.innerHTML = '';
+    ui.quiz = null;
+    document.body.classList.remove('quiz-open');
+  }
+
+  function startQuiz({ bankId, questionIds, mode = 'practice', config = {} }) {
+    const bank = findBank(bankId);
+    if (!bank) {
+      toast('题库不存在。', 'error');
+      return;
+    }
+    const available = new Set(bank.questions.map((question) => question.id));
+    const ids = [...new Set(questionIds || [])].filter((id) => available.has(id));
+    if (!ids.length) {
+      toast('没有可练习的题目。', 'info');
+      return;
+    }
+    closeModal();
+    teardownQuiz();
+    clearToasts();
+    ui.quiz = {
+      bankId,
+      questionIds: ids,
+      mode: mode === 'exam' ? 'exam' : 'practice',
+      index: 0,
+      drafts: {},
+      results: {},
+      startedAt: Date.now(),
+      timerId: null,
+      finished: false,
+      summary: null,
+      config: config || {},
+    };
+    document.body.classList.add('quiz-open');
+    ui.quiz.timerId = setInterval(tickQuizTimer, 1000);
+    renderQuiz();
+  }
+
+  function tickQuizTimer() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+    const node = $('#quizTimerValue');
+    if (node) node.textContent = formatClock((Date.now() - quiz.startedAt) / 1000);
+  }
+
+  function quizOptionsHtml(question, draft, result) {
+    const options = getDisplayOptions(question);
+    const correctIndex = getCorrectIndex(question);
+    const submittedIndex =
+      result && question.type === 'judge'
+        ? result.given === true
+          ? 0
+          : result.given === false
+            ? 1
+            : -1
+        : result
+          ? Number(result.given)
+          : -1;
+
+    return options
+      .map((text, index) => {
+        const value = question.type === 'judge' ? index === 0 : index;
+        const classes = ['option'];
+        if (result) {
+          if (index === correctIndex) classes.push('is-correct');
+          else if (index === submittedIndex) classes.push('is-wrong');
+          else classes.push('is-dimmed');
+        } else {
+          const selected = question.type === 'judge' ? draft === value : draft === index;
+          if (selected) classes.push('is-selected');
+        }
+        return `
+          <button class="${classes.join(' ')}" type="button" data-action="select-option" data-value="${question.type === 'judge' ? String(value) : index}" ${result ? 'disabled' : ''} aria-pressed="${question.type === 'judge' ? draft === value : draft === index}">
+            <span class="option-key">${optionLetter(index)}</span>
+            <span class="option-text">${esc(text)}</span>
+          </button>
+        `;
+      })
+      .join('');
+  }
+
+  function quizFeedbackHtml(question, result) {
+    if (!result) return '';
+    return `
+      <div class="answer-feedback ${result.isCorrect ? 'is-correct' : 'is-wrong'}" role="status">
+        <span class="feedback-icon">${icon(result.isCorrect ? 'circle-check' : 'circle-x')}</span>
+        <div class="feedback-copy">
+          <div class="feedback-title">${result.isCorrect ? '回答正确' : '回答错误'}</div>
+          <div class="feedback-answer">
+            ${
+              result.isCorrect
+                ? `正确答案：<strong>${esc(correctAnswerDisplay(question))}</strong>`
+                : `正确答案：<strong>${esc(correctAnswerDisplay(question))}</strong>　你的答案：<strong>${esc(givenAnswerDisplay(question, result.given))}</strong>`
+            }
+          </div>
+          <div class="feedback-explain"><strong>解析：</strong>${esc(question.explanation || '暂无解析。')}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function quizFootnoteHtml(question, result) {
+    if (ui.quiz?.mode === 'exam') {
+      return `${icon('keyboard')} ← → 切换题目 · Enter 下一题 · 可随时交卷`;
+    }
+    if (result) return `${icon('keyboard')} 按 Enter 进入下一题`;
+    if (question.type === 'fill') return `${icon('keyboard')} 输入答案后按 Enter 提交`;
+    return `${icon('keyboard')} 按 A / B / C / D 选择，按 Enter 提交`;
+  }
+
+  function renderQuiz({ preserveScroll = false } = {}) {
+    const quiz = ui.quiz;
+    if (!quiz) return;
+    const root = $('#quizRoot');
+    if (!root) return;
+    const oldScreen = $('.quiz-screen');
+    const oldScroll = oldScreen ? oldScreen.scrollTop : 0;
+
+    if (quiz.finished) {
+      root.innerHTML = quizSummaryHtml();
+      const screen = $('.quiz-screen');
+      if (screen) screen.scrollTop = 0;
+      return;
+    }
+
+    const bank = findBank(quiz.bankId);
+    const questions = getQuizQuestions();
+    const question = questions[quiz.index];
+    if (!bank || !question) {
+      teardownQuiz();
+      toast('练习内容无法继续，已退出。', 'error');
+      return;
+    }
+
+    const total = questions.length;
+    const result = quiz.mode === 'practice' ? quiz.results[question.id] || null : null;
+    const draft = quiz.drafts[question.id];
+    const answeredCount = questions.filter((item) => isAnswerProvided(quiz.drafts[item.id]) || quiz.results[item.id]).length;
+    const progress =
+      quiz.mode === 'practice'
+        ? (result ? quiz.index + 1 : quiz.index) / total
+        : answeredCount / total;
+    const topSub =
+      quiz.mode === 'exam'
+        ? `考试模式 · 已答 ${answeredCount} / ${total}`
+        : `练习模式 · 共 ${total} 题`;
+    const elapsed = (Date.now() - quiz.startedAt) / 1000;
+
+    let answerArea = '';
+    if (question.type === 'fill') {
+      const value = result ? result.given : draft;
+      answerArea = `
+        <div class="quiz-fill">
+          <label class="fill-label" for="fillAnswerInput">你的答案</label>
+          <input class="fill-input" id="fillAnswerInput" type="text" value="${esc(value ?? '')}" placeholder="在这里输入答案" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="填写答案" ${result ? 'disabled' : ''}>
+        </div>
+      `;
+    } else {
+      answerArea = `<div class="quiz-options">${quizOptionsHtml(question, draft, result)}</div>`;
+    }
+
+    let leftAction = '';
+    let rightAction = '';
+    if (quiz.mode === 'practice') {
+      if (result) {
+        const isLast = quiz.index === total - 1;
+        rightAction = `<button class="btn btn-primary" type="button" data-action="quiz-next">${isLast ? '查看结果' : '下一题'} ${icon(isLast ? 'flag' : 'arrow-right')}</button>`;
+      } else {
+        rightAction = `<button class="btn btn-primary" type="button" data-action="quiz-submit">${icon('check')}提交答案</button>`;
+      }
+    } else {
+      if (quiz.index > 0) {
+        leftAction = `<button class="btn btn-ghost" type="button" data-action="quiz-prev">${icon('arrow-left')}上一题</button>`;
+      }
+      const isLast = quiz.index === total - 1;
+      rightAction = `<button class="btn btn-primary" type="button" data-action="${isLast ? 'quiz-finish-now' : 'quiz-next'}">${isLast ? `${icon('flag')}交卷` : `下一题 ${icon('arrow-right')}`}</button>`;
+    }
+
+    const answerSheet =
+      quiz.mode === 'exam'
+        ? `
+          <div class="quiz-answer-sheet">
+            <div class="answer-sheet-title" id="quizSheetMeta">答题卡 · 已答 ${answeredCount} / ${total}</div>
+            ${questions
+              .map((item, index) => {
+                const answered = isAnswerProvided(quiz.drafts[item.id]);
+                return `<button class="sheet-dot ${index === quiz.index ? 'is-current' : ''} ${answered ? 'is-answered' : ''}" type="button" data-action="quiz-jump" data-index="${index}" aria-label="第 ${index + 1} 题${answered ? '，已作答' : ''}">${index + 1}</button>`;
+              })
+              .join('')}
+          </div>
+        `
+        : '';
+
+    root.innerHTML = `
+      <div class="quiz-screen" role="dialog" aria-modal="true" aria-label="答题界面">
+        <header class="quiz-top">
+          <span class="quiz-logo" aria-hidden="true">题</span>
+          <div class="quiz-top-title">
+            <div class="quiz-bank-title">${esc(bank.title)}</div>
+            <div class="quiz-bank-sub" id="quizBankSub">${topSub}</div>
+          </div>
+          <div class="quiz-top-right">
+            <span class="quiz-mode-pill ${quiz.mode === 'exam' ? 'exam' : ''}">${MODE_LABELS[quiz.mode]}</span>
+            <span class="quiz-timer" title="本次练习用时">${icon('timer')}<span id="quizTimerValue">${formatClock(elapsed)}</span></span>
+            ${quiz.mode === 'exam' ? '<button class="btn btn-ghost btn-xs" type="button" data-action="quiz-finish-now">交卷</button>' : ''}
+            <button class="icon-btn" type="button" data-action="quiz-exit" aria-label="退出本次练习" title="退出本次练习">${icon('x')}</button>
+          </div>
+        </header>
+        <div class="quiz-progress-line"><i style="width:${Math.round(progress * 100)}%"></i></div>
+        <div class="quiz-body">
+          <div class="quiz-card">
+            <div class="quiz-meta">
+              ${questionTypeBadge(question.type)}
+              <span class="quiz-index-text">第 ${quiz.index + 1} / ${total} 题</span>
+            </div>
+            <h2 class="quiz-stem">${renderStem(question.stem)}</h2>
+            ${answerArea}
+            ${quizFeedbackHtml(question, result)}
+            <div class="quiz-actions">
+              ${leftAction}
+              <div class="quiz-actions-right">${rightAction}</div>
+            </div>
+            ${answerSheet}
+          </div>
+          <div class="quiz-footnote">${quizFootnoteHtml(question, result)}</div>
+        </div>
+      </div>
+    `;
+
+    const screen = $('.quiz-screen');
+    if (screen) screen.scrollTop = preserveScroll ? oldScroll : 0;
+  }
+
+  function quizSummaryHtml() {
+    const quiz = ui.quiz;
+    if (!quiz || !quiz.summary) return '';
+    const bank = findBank(quiz.bankId);
+    const attempt = quiz.summary;
+    if (!bank) return '';
+    const answers = attempt.answers;
+    const total = attempt.total;
+    const correct = attempt.correct;
+    const wrong = total - correct;
+    const unanswered = answers.filter((answer) => !isAnswerProvided(answer.given)).length;
+    const answeredWrong = Math.max(0, wrong - unanswered);
+    const accuracy = total ? correct / total : 0;
+    const ringClass = accuracy >= 0.8 ? '' : accuracy >= 0.6 ? 'mid' : 'low';
+    const ringOffset = SCORE_RING_CIRCUMFERENCE * (1 - accuracy);
+
+    let title = '先把这一套错题弄懂。';
+    if (wrong === 0) title = '漂亮，全部答对。';
+    else if (accuracy >= 0.8) title = '手感不错，再稳一点。';
+    else if (accuracy >= 0.6) title = '基础在线，错题再炼一遍。';
+    else if (correct > 0) title = '别急，错题已经指明了方向。';
+
+    let sub = '';
+    if (wrong === 0) {
+      sub = `全部答对，共 ${total} 题。这样的状态，值得再来一套。`;
+    } else if (correct === 0) {
+      sub = `这次还没有答对，但每道错题都已经给出正确答案与解析。先只练错题，把不会的炼会。`;
+    } else {
+      sub = `共 ${total} 题，答对 ${correct} 题，错误 ${wrong} 题${unanswered ? `（其中未作答 ${unanswered} 题）` : ''}。错题已更新到错题本。`;
+    }
+
+    const wrongRows = [];
+    for (const answer of answers) {
+      if (answer.isCorrect) continue;
+      const question = findQuestion(bank, answer.questionId);
+      if (!question) continue;
+      const position = bank.questions.findIndex((item) => item.id === question.id) + 1;
+      const meta = `${questionTypeBadge(question.type)} <span class="stat-warn">${isAnswerProvided(answer.given) ? '答错' : '未作答'}</span>`;
+      wrongRows.push(
+        questionDetailsHtml({
+          position: position || 1,
+          question,
+          metaHtml: meta,
+          given: answer.given,
+          showGiven: true,
+        }),
+      );
+    }
+
+    const reviewBlock =
+      wrong > 0
+        ? `
+          <section class="summary-review">
+            <div class="summary-review-head">
+              <div>
+                <div class="summary-review-title">本次错题</div>
+                <div class="summary-review-sub">点击题目查看你的答案、正确答案与解析。</div>
+              </div>
+              <span class="pill pill-red">${wrong} 道</span>
+            </div>
+            <div class="question-list">${wrongRows.join('')}</div>
+          </section>
+        `
+        : `
+          <section class="summary-review">
+            <div class="summary-all-correct">
+              ${icon('circle-check')}
+              <div>
+                <strong>没有错题</strong>
+                <span>这次没有新增错题；如果之前错题本里有对应题目，答对后也已经自动移出。</span>
+              </div>
+            </div>
+          </section>
+        `;
+
+    return `
+      <div class="quiz-screen summary-screen" role="dialog" aria-modal="true" aria-label="练习结果">
+        <header class="quiz-top">
+          <span class="quiz-logo" aria-hidden="true">题</span>
+          <div class="quiz-top-title">
+            <div class="quiz-bank-title">${esc(bank.title)}</div>
+            <div class="quiz-bank-sub">${MODE_LABELS[attempt.mode] || '练习'} · 练习结果</div>
+          </div>
+          <div class="quiz-top-right">
+            <button class="btn btn-ghost btn-xs" type="button" data-action="quiz-return">返回题库</button>
+          </div>
+        </header>
+        <div class="quiz-progress-line"><i style="width:100%"></i></div>
+        <div class="quiz-summary-wrap">
+          <div class="summary-card">
+            <div class="summary-hero">
+              <div class="score-ring-wrap">
+                <svg class="score-ring" viewBox="0 0 160 160" aria-hidden="true">
+                  <circle class="score-ring-bg" cx="80" cy="80" r="${SCORE_RING_RADIUS}"></circle>
+                  <circle class="score-ring-fill ${ringClass}" cx="80" cy="80" r="${SCORE_RING_RADIUS}" style="stroke-dasharray:${SCORE_RING_CIRCUMFERENCE.toFixed(1)};stroke-dashoffset:${ringOffset.toFixed(1)}"></circle>
+                </svg>
+                <div class="score-center">
+                  <strong>${Math.round(accuracy * 100)}<small>%</small></strong>
+                  <span>正确率</span>
+                </div>
+              </div>
+              <div class="summary-copy">
+                <div class="summary-kicker">${MODE_LABELS[attempt.mode] || '练习'} · ${formatDateTime(attempt.finishedAt)}</div>
+                <h1 class="summary-title">${title}</h1>
+                <p class="summary-sub">${sub}</p>
+                <div class="summary-stats">
+                  <div class="summary-stat"><strong>${correct}</strong><span>答对</span></div>
+                  <div class="summary-stat"><strong>${answeredWrong}</strong><span>答错</span></div>
+                  <div class="summary-stat"><strong>${unanswered}</strong><span>未作答</span></div>
+                  <div class="summary-stat"><strong>${formatDurationText(attempt.durationSec)}</strong><span>用时</span></div>
+                </div>
+              </div>
+            </div>
+            <div class="summary-actions">
+              ${wrong > 0 ? `<button class="btn btn-primary" type="button" data-action="quiz-practice-wrong">${icon('rotate')}只练本次错题</button>` : ''}
+              <button class="btn ${wrong > 0 ? 'btn-soft' : 'btn-primary'}" type="button" data-action="quiz-restart">${icon('rotate')}再测一次</button>
+              <button class="btn btn-ghost" type="button" data-action="quiz-return">${icon('arrow-left')}返回题库</button>
+            </div>
+            ${reviewBlock}
+            <div class="summary-note">${icon('info')}本次成绩已计入数据统计；错题本只保留最近一次仍答错的题目。</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function submitQuizAnswer() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished || quiz.mode !== 'practice') return;
+    const question = getCurrentQuizQuestion();
+    if (!question) return;
+    if (quiz.results[question.id]) return;
+    const given = quiz.drafts[question.id];
+    if (!isAnswerProvided(given)) {
+      toast('请先选择或填写一个答案。', 'info');
+      if (question.type === 'fill') $('#fillAnswerInput')?.focus();
+      return;
+    }
+    const safeGiven = question.type === 'fill' ? String(given).trim() : given;
+    quiz.results[question.id] = { given: safeGiven, isCorrect: isGivenCorrect(question, safeGiven) };
+    renderQuiz({ preserveScroll: true });
+    requestAnimationFrame(() => {
+      const feedback = $('.answer-feedback');
+      if (feedback) feedback.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }
+
+  function selectQuizOption(rawValue) {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+    const question = getCurrentQuizQuestion();
+    if (!question || question.type === 'fill') return;
+    if (quiz.mode === 'practice' && quiz.results[question.id]) return;
+    let value;
+    if (question.type === 'judge') {
+      if (typeof rawValue === 'boolean') value = rawValue;
+      else if (rawValue === 'true') value = true;
+      else if (rawValue === 'false') value = false;
+      else if (rawValue === 0) value = true;
+      else if (rawValue === 1) value = false;
+      else return;
+    } else {
+      value = Number(rawValue);
+      if (!Number.isInteger(value) || value < 0 || value >= question.options.length) return;
+    }
+    quiz.drafts[question.id] = value;
+    renderQuiz({ preserveScroll: true });
+  }
+
+  function quizNext() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+    const questions = getQuizQuestions();
+    if (quiz.mode === 'practice') {
+      const current = questions[quiz.index];
+      if (current && !quiz.results[current.id]) return;
+    }
+    if (quiz.index < questions.length - 1) {
+      quiz.index += 1;
+      renderQuiz();
+      return;
+    }
+    if (quiz.mode === 'exam') openExamSubmitConfirm();
+    else finishQuiz();
+  }
+
+  function quizPrev() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished || quiz.mode !== 'exam' || quiz.index <= 0) return;
+    quiz.index -= 1;
+    renderQuiz();
+  }
+
+  function jumpQuiz(index) {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished || quiz.mode !== 'exam') return;
+    const questions = getQuizQuestions();
+    const target = Number(index);
+    if (!Number.isInteger(target) || target < 0 || target >= questions.length) return;
+    quiz.index = target;
+    renderQuiz();
+  }
+
+  function handleQuizEnter() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+    if (quiz.mode === 'practice') {
+      const question = getCurrentQuizQuestion();
+      if (!question) return;
+      if (quiz.results[question.id]) quizNext();
+      else submitQuizAnswer();
+    } else {
+      const questions = getQuizQuestions();
+      if (quiz.index < questions.length - 1) quizNext();
+      else openExamSubmitConfirm();
+    }
+  }
+
+  function finishQuiz() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+    const bank = findBank(quiz.bankId);
+    if (!bank) {
+      teardownQuiz();
+      return;
+    }
+    const questions = getQuizQuestions();
+    const answers = questions.map((question) => {
+      const raw = quiz.mode === 'practice' ? quiz.results[question.id]?.given : quiz.drafts[question.id];
+      const provided = isAnswerProvided(raw);
+      const given = provided ? (question.type === 'fill' ? String(raw).trim() : raw) : null;
+      return {
+        questionId: question.id,
+        given,
+        isCorrect: provided && isGivenCorrect(question, given),
+      };
+    });
+    const correct = answers.filter((answer) => answer.isCorrect).length;
+    const total = answers.length;
+    const durationSec = Math.max(0, Math.round((Date.now() - quiz.startedAt) / 1000));
+    const finishedAt = new Date().toISOString();
+    const attempt = {
+      id: uid('attempt'),
+      bankId: bank.id,
+      mode: quiz.mode,
+      questionIds: questions.map((question) => question.id),
+      answers,
+      total,
+      correct,
+      durationSec,
+      startedAt: new Date(quiz.startedAt).toISOString(),
+      finishedAt,
+    };
+    state.attempts.push(attempt);
+    persistState();
+    if (quiz.timerId) clearInterval(quiz.timerId);
+    quiz.timerId = null;
+    quiz.finished = true;
+    quiz.summary = attempt;
+    renderQuiz();
+    updateChrome();
+  }
+
+  function openQuizExitConfirm() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+    openConfirm({
+      title: '退出本次练习？',
+      descHtml: '<p>本次已经填写或提交的答案都不会计入成绩，也不会更新错题本。</p><p>离开后，这道题的计时会重新开始。</p>',
+      confirmLabel: '退出练习',
+      tone: 'danger',
+      iconName: 'alert',
+      onConfirm: () => {
+        teardownQuiz();
+        renderRoute();
+        toast('已退出，本次作答未计入统计', 'info');
+      },
+    });
+  }
+
+  function openExamSubmitConfirm() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished || quiz.mode !== 'exam') return;
+    const questions = getQuizQuestions();
+    const unanswered = questions.filter((question) => !isAnswerProvided(quiz.drafts[question.id])).length;
+    openConfirm({
+      title: unanswered ? '现在交卷？' : '确认交卷？',
+      descHtml: unanswered
+        ? `<p>还有 <strong>${unanswered}</strong> 题未作答。未作答的题目会按错误计入本次成绩。</p>`
+        : '<p>所有题目都已经作答。交卷后可以查看成绩、正确答案与解析。</p>',
+      confirmLabel: '交卷',
+      tone: 'primary',
+      iconName: 'flag',
+      onConfirm: finishQuiz,
+    });
+  }
+
+  function closeQuizToBank() {
+    const quiz = ui.quiz;
+    if (!quiz) return;
+    const bankId = quiz.bankId;
+    teardownQuiz();
+    navigate(`bank/${encodeURIComponent(bankId)}`);
+  }
+
+  function restartQuiz() {
+    const quiz = ui.quiz;
+    if (!quiz) return;
+    const ids = quiz.config?.shuffle ? shuffleList(quiz.questionIds) : quiz.questionIds.slice();
+    startQuiz({
+      bankId: quiz.bankId,
+      questionIds: ids,
+      mode: quiz.mode,
+      config: quiz.config,
+    });
+  }
+
+  function practiceWrongFromSummary() {
+    const quiz = ui.quiz;
+    const attempt = quiz?.summary;
+    if (!quiz || !attempt) return;
+    const ids = attempt.answers.filter((answer) => !answer.isCorrect).map((answer) => answer.questionId);
+    if (!ids.length) {
+      toast('本次没有错题。', 'info');
+      return;
+    }
+    startQuiz({
+      bankId: quiz.bankId,
+      questionIds: ids,
+      mode: 'practice',
+      config: { source: 'wrong', mode: 'practice', shuffle: Boolean(quiz.config?.shuffle) },
+    });
+  }
+
+  // ============================================================
+  // 路由与页面渲染
+  // ============================================================
+  function parseRoute() {
+    const raw = (location.hash || '#/home').replace(/^#\/?/, '');
+    if (!raw) return { name: 'home' };
+    const parts = raw.split('/');
+    const name = parts[0];
+    if (name === 'bank') {
+      let bankId = '';
+      try {
+        bankId = decodeURIComponent(parts.slice(1).join('/'));
+      } catch {
+        bankId = '';
+      }
+      return { name: 'bank', bankId };
+    }
+    if (['home', 'banks', 'new', 'wrong', 'stats', 'settings'].includes(name)) return { name };
+    return { name: 'home' };
+  }
+
+  function navigate(path) {
+    const target = `#/${String(path || '').replace(/^#?\/?/, '')}`;
+    if (location.hash === target) {
+      renderRoute();
+    } else {
+      location.hash = target;
+    }
+  }
+
+  function setActiveNav(key) {
+    for (const link of $$('.nav-link')) {
+      link.classList.toggle('active', link.dataset.nav === key);
+    }
+  }
+
+  function renderRoute({ keepScroll = false } = {}) {
+    const route = parseRoute();
+    ui.route = route;
+    const page = $('#page');
+    if (!page) return;
+    let html = '';
+    let navKey = route.name === 'bank' ? 'banks' : route.name;
+    let pageTitle = NAV_TITLES[route.name] || '学习台';
+    let documentTitle = `${pageTitle} · 题炼`;
+    let bank = null;
+    let attach = null;
+
+    if (route.name === 'home') {
+      html = renderHomePage();
+    } else if (route.name === 'banks') {
+      html = renderBanksPage();
+      attach = attachBanksPage;
+    } else if (route.name === 'new') {
+      html = renderNewPage();
+      attach = attachNewPage;
+      navKey = '';
+    } else if (route.name === 'wrong') {
+      html = renderWrongPage();
+    } else if (route.name === 'stats') {
+      html = renderStatsPage();
+    } else if (route.name === 'settings') {
+      html = renderSettingsPage();
+      attach = attachSettingsPage;
+    } else if (route.name === 'bank') {
+      bank = findBank(route.bankId);
+      if (bank) {
+        html = renderBankDetailPage(bank);
+        attach = attachBankDetailPage;
+        pageTitle = '题库详情';
+        documentTitle = `${bank.title} · 题炼`;
+      } else {
+        pageTitle = '题库不存在';
+        documentTitle = '题库不存在 · 题炼';
+        html = emptyStateHtml({
+          iconName: 'search',
+          title: '没有找到这个题库',
+          text: '它可能已经被删除，或者链接不完整。可以返回我的题库重新选择。',
+          action: `<a class="btn btn-primary" href="#/banks">${icon('library')}返回我的题库</a>`,
+        });
+      }
+    }
+
+    const topbarTitle = $('#topbarTitle');
+    if (topbarTitle) topbarTitle.textContent = pageTitle;
+    document.title = documentTitle;
+    setActiveNav(navKey);
+    page.innerHTML = html;
+    if (attach) attach();
+    if (!keepScroll) window.scrollTo(0, 0);
+    closeSidebar();
+    updateChrome();
+
+    if (route.name === 'new') {
+      const newLink = $('.sidebar-new');
+      if (newLink) newLink.classList.add('is-current');
+    } else {
+      const newLink = $('.sidebar-new');
+      if (newLink) newLink.classList.remove('is-current');
+    }
+  }
+
+  // ============================================================
+  // 侧边栏
+  // ============================================================
+  function openSidebar() {
+    const sidebar = $('#sidebar');
+    const scrim = $('#sidebarScrim');
+    const menu = $('#menuBtn');
+    if (sidebar) sidebar.classList.add('open');
+    if (scrim) scrim.classList.add('show');
+    if (menu) menu.setAttribute('aria-expanded', 'true');
+  }
+
+  function closeSidebar() {
+    const sidebar = $('#sidebar');
+    const scrim = $('#sidebarScrim');
+    const menu = $('#menuBtn');
+    if (sidebar) sidebar.classList.remove('open');
+    if (scrim) scrim.classList.remove('show');
+    if (menu) menu.setAttribute('aria-expanded', 'false');
+  }
+
+  // ============================================================
+  // 文档事件
+  // ============================================================
+  function reportCallbackError(error) {
+    console.error(error);
+    toast(error?.message ? `操作失败：${error.message}` : '操作失败，请稍后重试。', 'error', 5000);
+  }
+
+  function handleDocumentClick(event) {
+    const navLink = event.target.closest?.('.nav-link, .sidebar-new, .brand');
+    if (navLink) closeSidebar();
+
+    const actionTarget = event.target.closest?.('[data-action]');
+    if (!actionTarget) return;
+    const action = actionTarget.dataset.action;
+
+    if (action === 'modal-backdrop') {
+      if (event.target === actionTarget) closeModal();
+      return;
+    }
+
+    event.preventDefault();
+
+    switch (action) {
+      case 'close-sidebar':
+        closeSidebar();
+        break;
+      case 'close-modal':
+        closeModal();
+        break;
+      case 'confirm-cancel':
+        closeModal();
+        break;
+      case 'confirm-accept': {
+        const callback = ui.confirmAction;
+        closeModal();
+        if (callback) {
+          try {
+            const result = callback();
+            if (result && typeof result.catch === 'function') result.catch(reportCallbackError);
+          } catch (error) {
+            reportCallbackError(error);
+          }
+        }
+        break;
+      }
+      case 'export-data':
+        exportBackup();
+        break;
+      case 'trigger-import':
+        $('#importFile')?.click();
+        break;
+      case 'start-quiz': {
+        if (ui.quiz) break;
+        openQuizConfig(actionTarget.dataset.bank, { source: actionTarget.dataset.source || 'all' });
+        break;
+      }
+      case 'start-single': {
+        if (ui.quiz) break;
+        startQuiz({
+          bankId: actionTarget.dataset.bank,
+          questionIds: [actionTarget.dataset.qid],
+          mode: 'practice',
+          config: { source: 'single', mode: 'practice', shuffle: false },
+        });
+        break;
+      }
+      case 'rename-bank':
+        openRenameBank(actionTarget.dataset.bank);
+        break;
+      case 'delete-bank':
+        openDeleteBank(actionTarget.dataset.bank);
+        break;
+      case 'reset-stats':
+        openResetStatsConfirm();
+        break;
+      case 'cancel-generation':
+        cancelGeneration();
+        break;
+      case 'select-option':
+        selectQuizOption(actionTarget.dataset.value);
+        break;
+      case 'quiz-submit':
+        submitQuizAnswer();
+        break;
+      case 'quiz-next':
+        quizNext();
+        break;
+      case 'quiz-prev':
+        quizPrev();
+        break;
+      case 'quiz-jump':
+        jumpQuiz(actionTarget.dataset.index);
+        break;
+      case 'quiz-exit':
+        openQuizExitConfirm();
+        break;
+      case 'quiz-finish-now':
+        openExamSubmitConfirm();
+        break;
+      case 'quiz-return':
+        closeQuizToBank();
+        break;
+      case 'quiz-restart':
+        restartQuiz();
+        break;
+      case 'quiz-practice-wrong':
+        practiceWrongFromSummary();
+        break;
+      default:
+        break;
+    }
+  }
+
+  function handleDocumentInput(event) {
+    const target = event.target;
+    if (!(target instanceof Element) || !target.classList.contains('fill-input')) return;
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+    const question = getCurrentQuizQuestion();
+    if (!question) return;
+    if (quiz.mode === 'practice' && quiz.results[question.id]) return;
+    quiz.drafts[question.id] = target.value;
+    if (quiz.mode === 'exam') updateExamAnswerMeta();
+  }
+
+  function updateExamAnswerMeta() {
+    const quiz = ui.quiz;
+    if (!quiz || quiz.mode !== 'exam' || quiz.finished) return;
+    const questions = getQuizQuestions();
+    const answered = questions.filter((question) => isAnswerProvided(quiz.drafts[question.id])).length;
+    const total = questions.length;
+    const bankSub = $('#quizBankSub');
+    if (bankSub) bankSub.textContent = `考试模式 · 已答 ${answered} / ${total}`;
+    const sheetMeta = $('#quizSheetMeta');
+    if (sheetMeta) sheetMeta.textContent = `答题卡 · 已答 ${answered} / ${total}`;
+    const current = getCurrentQuizQuestion();
+    const currentDot = $(`.sheet-dot[data-index="${quiz.index}"]`);
+    if (currentDot && current) currentDot.classList.toggle('is-answered', isAnswerProvided(quiz.drafts[current.id]));
+    const bar = $('.quiz-progress-line i');
+    if (bar) bar.style.width = `${Math.round((answered / Math.max(1, total)) * 100)}%`;
+  }
+
+  function handleDocumentKeydown(event) {
+    const key = event.key;
+    const modalOpen = Boolean($('.modal-backdrop'));
+    const fileExtractOpen = Boolean($('#fileExtractOverlay'));
+    const overlayOpen = Boolean($('#genOverlay')) || fileExtractOpen;
+
+    if (key === 'Escape') {
+      if (fileExtractOpen) {
+        event.preventDefault();
+        return;
+      }
+      if (modalOpen) {
+        event.preventDefault();
+        closeModal();
+        return;
+      }
+      if (overlayOpen) {
+        event.preventDefault();
+        cancelGeneration();
+        return;
+      }
+      if ($('#sidebar')?.classList.contains('open')) {
+        closeSidebar();
+        return;
+      }
+      if (ui.quiz && !ui.quiz.finished) {
+        event.preventDefault();
+        openQuizExitConfirm();
+      }
+      return;
+    }
+
+    if (modalOpen || overlayOpen) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const quiz = ui.quiz;
+    if (!quiz || quiz.finished) return;
+
+    const target = event.target;
+    const isTyping =
+      target instanceof Element && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
+
+    if (isTyping) {
+      if (target.classList.contains('fill-input') && key === 'Enter') {
+        event.preventDefault();
+        handleQuizEnter();
+      }
+      return;
+    }
+
+    if (key === 'Enter') {
+      if (target instanceof Element && target.closest('button, a, summary, input, textarea, select')) return;
+      event.preventDefault();
+      handleQuizEnter();
+      return;
+    }
+
+    if (key === 'ArrowRight' && quiz.mode === 'exam') {
+      event.preventDefault();
+      quizNext();
+      return;
+    }
+    if (key === 'ArrowLeft' && quiz.mode === 'exam') {
+      event.preventDefault();
+      quizPrev();
+      return;
+    }
+
+    const question = getCurrentQuizQuestion();
+    if (!question || question.type === 'fill') return;
+    if (quiz.mode === 'practice' && quiz.results[question.id]) return;
+
+    let index = -1;
+    const lower = key.toLowerCase();
+    if (lower.length === 1 && lower >= 'a' && lower <= 'f') index = lower.charCodeAt(0) - 97;
+    else if (/^[1-6]$/.test(key)) index = Number(key) - 1;
+    if (index < 0) return;
+    const options = getDisplayOptions(question);
+    if (index >= options.length) return;
+    event.preventDefault();
+    if (question.type === 'judge') selectQuizOption(index === 0);
+    else selectQuizOption(index);
+  }
+
+  function handleBeforeUnload(event) {
+    if (ui.quiz && !ui.quiz.finished) {
+      event.preventDefault();
+      event.returnValue = '';
+      return '';
+    }
+  }
+
+  function attachGlobalEvents() {
+    document.addEventListener('click', handleDocumentClick);
+    document.addEventListener('input', handleDocumentInput);
+    document.addEventListener('keydown', handleDocumentKeydown);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('hashchange', () => {
+      if ($('#genOverlay') || $('#fileExtractOverlay')) return;
+      closeSidebar();
+      if ($('.modal-backdrop')) closeModal();
+      renderRoute();
+    });
+    window.addEventListener('resize', () => {
+      if (window.innerWidth > 920) closeSidebar();
+    });
+    const menuBtn = $('#menuBtn');
+    if (menuBtn) {
+      menuBtn.setAttribute('aria-expanded', 'false');
+      menuBtn.addEventListener('click', openSidebar);
+    }
+  }
+
+  async function detectRuntime() {
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') {
+      runtime.proxy = false;
+      runtime.checked = true;
+      return;
+    }
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1800);
+      const response = await fetch(new URL('api/health', document.baseURI), {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (response.ok) {
+        const data = await response.json();
+        runtime.proxy = Boolean(data?.proxy);
+      }
+    } catch {
+      runtime.proxy = false;
+    } finally {
+      runtime.checked = true;
+    }
+  }
+
+  async function init() {
+    attachGlobalEvents();
+    const loaded = loadState();
+    state = loaded.state;
+    settings = loadSettings();
+    if (loaded.fresh) persistState();
+    await detectRuntime();
+    updateConnectionPill();
+    if (!location.hash) {
+      history.replaceState(null, '', '#/home');
+    }
+    renderRoute();
+    if (loaded.warning) {
+      setTimeout(() => toast(loaded.warning, 'error', 7500), 400);
+    }
+  }
+
+  init().catch((error) => {
+    console.error(error);
+    const page = $('#page');
+    if (page) {
+      page.innerHTML = emptyStateHtml({
+        iconName: 'alert',
+        title: '页面加载失败',
+        text: `请刷新页面重试。如果问题持续存在，可以打开开发者工具查看错误信息。${esc(error?.message || '')}`,
+      });
+    }
+    toast('页面加载失败，请刷新重试。', 'error', 6000);
+  });
+})();
