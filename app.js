@@ -9,11 +9,12 @@
   const AI = globalThis.TilianAI;
   const Extractor = globalThis.TilianExtractor;
 
-  const APP_VERSION = '1.6.0';
+  const APP_VERSION = '1.7.0';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
-  const TYPE_ORDER = ['single', 'judge', 'fill'];
+  const ANNOUNCEMENT_SEEN_KEY = 'tilian.announcement.seen.v1';
+  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill'];
   const MODE_LABELS = { practice: '练习模式', exam: '考试模式' };
   const NAV_TITLES = {
     home: '学习台',
@@ -29,6 +30,7 @@
 
   const TYPE_META = {
     single: { label: '单选题', short: '单选', mark: '单', desc: '四个选项中选一个', barClass: '' },
+    multi: { label: '多选题', short: '多选', mark: '多', desc: '选出所有正确选项', barClass: 'multi' },
     judge: { label: '判断题', short: '判断', mark: '判', desc: '判断说法对或错', barClass: 'judge' },
     fill: { label: '填空题', short: '填空', mark: '填', desc: '自己填写关键词', barClass: 'fill' },
   };
@@ -113,6 +115,65 @@
     'TCP 三次握手与四次挥手',
     '高中化学 氧化还原反应',
     '英语语法 虚拟语气',
+  ];
+
+  const CHANGELOG = [
+    {
+      version: '1.7.0',
+      date: '2026-12-29',
+      title: '多选题上线，更新公告常驻',
+      summary: '新增多选题，支持 AI / 本地出题、练习与统计；此后每次更新都会在「更新公告」里说明。',
+      items: [
+        '新增「多选题」：AI 出题、文件识别出题、课程知识地图出题、继续加题和本地资料出题都支持多选题。',
+        '多选题可以选择多个选项；少选、多选或选错均不得分，提交后显示全部正确选项与你的选择。',
+        '答题卡、错题本、结果页、数据统计、题型筛选、薄弱点分析和题库导入导出均已适配多选题。',
+        '新增「更新公告」：首页展示最新更新，侧栏与公告弹窗可查看历史版本；更新到新版本后首次打开会自动提示一次。',
+      ],
+    },
+    {
+      version: '1.6.0',
+      date: '2026-12-28',
+      title: '练习日历与连续打卡',
+      summary: '用日历点亮每一次练习，记录当前连续天数与最长连续天数。',
+      items: [
+        '数据统计页新增练习日历，按天显示练习次数，悬停可看题数和正确率。',
+        '统计当前连续练习天数、最长连续、累计练习天数与累计练习次数；支持切换月份和回到本月。',
+        '今天还没练习时，当前连续会保留到昨天并提醒续签。',
+      ],
+    },
+    {
+      version: '1.5.0',
+      date: '2026-12-28',
+      title: '手机同步（局域网扫码互传）',
+      summary: '同一 Wi-Fi 下，手机与电脑扫码互传题库、答题记录和课程地图。',
+      items: [
+        '电脑本地版开启手机同步后显示二维码，手机扫码即可打开互传页。',
+        '支持电脑 → 手机、手机 → 电脑双向传输，可选择合并导入或覆盖本机，并支持关闭同步。',
+        '只传题库、答题记录和课程地图，不经过云端、不传 API Key 与 AI 设置。',
+      ],
+    },
+    {
+      version: '1.4.0',
+      date: '2026-12-28',
+      title: '课程知识地图、继续加题与樱花特效',
+      summary: '输入课程名生成知识地图，从知识点直接建库，并给已有题库继续加题。',
+      items: [
+        '新增课程知识地图：输入课程名，AI 梳理知识点、学习路径和常见考点，每个知识点都能直接出题。',
+        '题库详情新增「继续加题」，可选择数量、难度与题型，AI 会参考已有题目避免重复。',
+        '首页与题炼加入鼠标点击樱花特效。',
+      ],
+    },
+    {
+      version: '1.3.0',
+      date: '2026-12-28',
+      title: 'Elysia 主题与 AI 学习分析',
+      summary: '换成粉蓝星夜主题，并加入课程知识点与薄弱点分析。',
+      items: [
+        '题炼与主页采用 Elysia 粉蓝星夜主题，首页使用爱莉希雅主视觉。',
+        '新增 AI 分析课程知识点与每个题库下方 AI 薄弱知识点分析入口。',
+        '侧栏增加返回 kamidesune物语主页的链接。',
+      ],
+    },
   ];
 
   const SAMPLE_MATERIALS = {
@@ -218,13 +279,43 @@
   function isAnswerProvided(value) {
     if (value === null || value === undefined) return false;
     if (typeof value === 'string') return value.trim().length > 0;
+    if (Array.isArray(value)) return value.length > 0;
     return true;
+  }
+
+  function normalizeGivenAnswer(question, raw) {
+    if (raw === null || raw === undefined) return null;
+    if (question.type === 'fill') return typeof raw === 'string' ? raw.trim() || null : null;
+    if (question.type === 'judge') return typeof raw === 'boolean' ? raw : null;
+    if (question.type === 'single') {
+      const options = Array.isArray(question.options) ? question.options : [];
+      const index = Number(raw);
+      return Number.isInteger(index) && index >= 0 && index < options.length ? index : null;
+    }
+    if (question.type === 'multi') {
+      if (!Array.isArray(raw)) return null;
+      const options = Array.isArray(question.options) ? question.options : [];
+      const indexes = [
+        ...new Set(
+          raw
+            .map((value) => Number(value))
+            .filter((value) => Number.isInteger(value) && value >= 0 && value < options.length),
+        ),
+      ].sort((a, b) => a - b);
+      return indexes.length ? indexes : null;
+    }
+    return raw;
   }
 
   function isGivenCorrect(question, given) {
     if (!isAnswerProvided(given)) return false;
     if (question.type === 'single') return Number(given) === Number(question.answer) && Number.isInteger(Number(given));
     if (question.type === 'judge') return Boolean(given) === Boolean(question.answer);
+    if (question.type === 'multi') {
+      const chosen = normalizeGivenAnswer(question, given);
+      const answer = Array.isArray(question.answer) ? question.answer : [];
+      return Array.isArray(chosen) && chosen.length === answer.length && chosen.every((index) => answer.includes(index));
+    }
     if (question.type === 'fill') {
       const target = normalizeFillAnswer(given);
       if (!target) return false;
@@ -243,7 +334,7 @@
   }
 
   function getDisplayOptions(question) {
-    if (question.type === 'single') return Array.isArray(question.options) ? question.options : [];
+    if (question.type === 'single' || question.type === 'multi') return Array.isArray(question.options) ? question.options : [];
     if (question.type === 'judge') return ['正确', '错误'];
     return [];
   }
@@ -263,6 +354,14 @@
       const answers = Array.isArray(question.answer) ? question.answer : [question.answer];
       return answers.filter(Boolean).join(' / ') || '—';
     }
+    if (question.type === 'multi') {
+      const options = getDisplayOptions(question);
+      const indexes = Array.isArray(question.answer)
+        ? question.answer.filter((index) => Number.isInteger(index) && options[index])
+        : [];
+      if (!indexes.length) return '—';
+      return indexes.map((index) => `${optionLetter(index)}. ${options[index]}`).join('；');
+    }
     const options = getDisplayOptions(question);
     const index = getCorrectIndex(question);
     if (index < 0 || !options[index]) return '—';
@@ -273,6 +372,13 @@
     if (!isAnswerProvided(given)) return '未作答';
     if (question.type === 'fill') return String(given).trim();
     const options = getDisplayOptions(question);
+    if (question.type === 'multi') {
+      const indexes = Array.isArray(given)
+        ? [...new Set(given.map((value) => Number(value)).filter((value) => Number.isInteger(value) && options[value]))].sort((a, b) => a - b)
+        : [];
+      if (!indexes.length) return '未作答';
+      return indexes.map((index) => `${optionLetter(index)}. ${options[index]}`).join('；');
+    }
     let index = -1;
     if (question.type === 'judge') index = given === true ? 0 : given === false ? 1 : -1;
     if (question.type === 'single') index = Number.isInteger(Number(given)) ? Number(given) : -1;
@@ -472,6 +578,14 @@
   function normalizeTypeKey(value) {
     const type = String(value || '').trim().toLowerCase();
     if (!type) return '';
+    if (
+      type.includes('多选') ||
+      type.includes('多项') ||
+      type.includes('不定项') ||
+      ['multi', 'multi_choice', 'multiple_select', 'multiple_selection', 'multi_select', 'multi_answer', 'multiple_answers', 'checkbox'].includes(type)
+    ) {
+      return 'multi';
+    }
     if (type.includes('单选') || type === 'single') return 'single';
     if (type.includes('判断') || type === 'judge') return 'judge';
     if (type.includes('填空') || type === 'fill') return 'fill';
@@ -494,6 +608,27 @@
     return -1;
   }
 
+  function parseMultiAnswerIndices(value, length) {
+    const items = [];
+    if (Array.isArray(value)) items.push(...value);
+    else if (typeof value === 'number') items.push(value);
+    else if (typeof value === 'string') {
+      const text = value.trim();
+      if (!text) return [];
+      if (/^[A-Fa-f](?:\s*[,，、;；/]?\s*[A-Fa-f])+$/.test(text)) items.push(...(text.match(/[A-Fa-f]/g) || []));
+      else if (/^\d(?:\s*[,，、;；/]?\s*\d)+$/.test(text)) items.push(...(text.match(/\d/g) || []));
+      else items.push(...text.split(/[,，、;；/\s]+/).map((item) => item.trim()).filter(Boolean));
+    }
+    const indexes = [];
+    for (const item of items) {
+      let rawItem = item;
+      if (rawItem && typeof rawItem === 'object') rawItem = rawItem.index ?? rawItem.answer ?? rawItem.value ?? rawItem.text ?? '';
+      const index = parseAnswerIndex(typeof rawItem === 'string' ? rawItem : Number(rawItem), length);
+      if (index >= 0) indexes.push(index);
+    }
+    return [...new Set(indexes)].sort((a, b) => a - b);
+  }
+
   function parseBooleanAnswer(value) {
     if (typeof value === 'boolean') return value;
     if (typeof value === 'number') {
@@ -510,7 +645,10 @@
     if (!raw || typeof raw !== 'object') return null;
     let type = normalizeTypeKey(raw.type);
     if (!type) {
-      if (Array.isArray(raw.options)) type = 'single';
+      if (Array.isArray(raw.options)) {
+        const inferredAnswer = raw.answer ?? raw.correct_answer ?? raw.correctAnswer ?? raw.correct;
+        type = Array.isArray(inferredAnswer) && inferredAnswer.length > 1 ? 'multi' : 'single';
+      }
       else if (typeof raw.answer === 'boolean') type = 'judge';
       else type = 'fill';
     }
@@ -531,6 +669,18 @@
       if (options.length < 2) return null;
       const answer = parseAnswerIndex(raw.answer, options.length);
       if (answer < 0) return null;
+      return { id, type, stem, options, answer, explanation };
+    }
+    if (type === 'multi') {
+      const options = Array.isArray(raw.options)
+        ? raw.options.map((item) => String(item ?? '').trim()).filter(Boolean).slice(0, 6)
+        : [];
+      if (options.length < 3) return null;
+      const answer = parseMultiAnswerIndices(
+        raw.answer ?? raw.correct_answer ?? raw.correctAnswer ?? raw.correct,
+        options.length,
+      );
+      if (answer.length < 2 || answer.length >= options.length) return null;
       return { id, type, stem, options, answer, explanation };
     }
     if (type === 'judge') {
@@ -629,15 +779,7 @@
       if (!question || used.has(item.questionId)) continue;
       used.add(item.questionId);
 
-      let given = item.given ?? null;
-      if (question.type === 'fill') {
-        given = typeof given === 'string' ? given.trim() : null;
-      } else if (question.type === 'judge') {
-        given = typeof given === 'boolean' ? given : null;
-      } else if (question.type === 'single') {
-        const index = Number(given);
-        given = Number.isInteger(index) && index >= 0 && index < question.options.length ? index : null;
-      }
+      const given = normalizeGivenAnswer(question, item.given ?? null);
       answers.push({
         questionId: question.id,
         given,
@@ -1067,7 +1209,12 @@
   }
 
   function getTypeStats() {
-    const map = { single: { total: 0, correct: 0 }, judge: { total: 0, correct: 0 }, fill: { total: 0, correct: 0 } };
+    const map = {
+      single: { total: 0, correct: 0 },
+      multi: { total: 0, correct: 0 },
+      judge: { total: 0, correct: 0 },
+      fill: { total: 0, correct: 0 },
+    };
     const bankMap = new Map(state.banks.map((bank) => [bank.id, bank]));
     for (const attempt of state.attempts) {
       const bank = bankMap.get(attempt.bankId);
@@ -1317,7 +1464,7 @@
   }
 
   function getQuestionCounts(bank) {
-    const counts = { single: 0, judge: 0, fill: 0 };
+    const counts = { single: 0, multi: 0, judge: 0, fill: 0 };
     for (const question of bank.questions) counts[question.type] += 1;
     return counts;
   }
@@ -1741,19 +1888,35 @@
   function optionsStaticHtml(question, given, showGiven) {
     const options = getDisplayOptions(question);
     if (!options.length) return '';
-    const correctIndex = getCorrectIndex(question);
-    let givenIndex = -1;
+    const correctIndexes = new Set(
+      question.type === 'multi'
+        ? Array.isArray(question.answer)
+          ? question.answer
+          : []
+        : [getCorrectIndex(question)].filter((index) => index >= 0),
+    );
+    const givenIndexes = new Set();
     if (showGiven) {
-      if (question.type === 'judge') givenIndex = given === true ? 0 : given === false ? 1 : -1;
-      if (question.type === 'single') givenIndex = Number.isInteger(Number(given)) ? Number(given) : -1;
+      if (question.type === 'judge') {
+        const givenIndex = given === true ? 0 : given === false ? 1 : -1;
+        if (givenIndex >= 0) givenIndexes.add(givenIndex);
+      } else if (question.type === 'single') {
+        const givenIndex = Number.isInteger(Number(given)) ? Number(given) : -1;
+        if (givenIndex >= 0) givenIndexes.add(givenIndex);
+      } else if (question.type === 'multi' && Array.isArray(given)) {
+        for (const value of given) {
+          const index = Number(value);
+          if (Number.isInteger(index) && index >= 0 && index < options.length) givenIndexes.add(index);
+        }
+      }
     }
     return `
       <div class="option-static">
         ${options
           .map((text, index) => {
             const classes = ['option-static-item'];
-            if (index === correctIndex) classes.push('correct');
-            else if (index === givenIndex) classes.push('wrong');
+            if (correctIndexes.has(index)) classes.push('correct');
+            else if (givenIndexes.has(index)) classes.push('wrong');
             return `
               <div class="${classes.join(' ')}">
                 <span class="option-static-key">${optionLetter(index)}</span>
@@ -1816,6 +1979,83 @@
         </div>
       </details>
     `;
+  }
+
+  // ============================================================
+  // 更新公告
+  // ============================================================
+  let announcementSeenMemory = '';
+
+  function announcementSeenVersion() {
+    try {
+      return localStorage.getItem(ANNOUNCEMENT_SEEN_KEY) || announcementSeenMemory;
+    } catch {
+      return announcementSeenMemory;
+    }
+  }
+
+  function markAnnouncementsSeen() {
+    announcementSeenMemory = APP_VERSION;
+    try {
+      localStorage.setItem(ANNOUNCEMENT_SEEN_KEY, APP_VERSION);
+    } catch {
+      // 本地存储不可用时只记录在内存中。
+    }
+  }
+
+  function announcementBannerHtml() {
+    const latest = CHANGELOG.find((entry) => entry.version === APP_VERSION) || CHANGELOG[0];
+    if (!latest) return '';
+    return `
+      <section class="announcement-banner" aria-label="最新更新公告">
+        <span class="announcement-icon" aria-hidden="true">${icon('sparkles')}</span>
+        <div class="announcement-copy">
+          <div class="announcement-meta">
+            <span class="announcement-badge">v${esc(latest.version)} 更新</span>
+            <span class="announcement-date">${esc(latest.date)}</span>
+          </div>
+          <strong>${esc(latest.title)}</strong>
+          <p>${esc(latest.summary)}</p>
+        </div>
+        <button class="btn btn-ghost btn-sm announcement-open" type="button" data-action="open-announcements">查看更新内容 ${icon('arrow-right')}</button>
+      </section>
+    `;
+  }
+
+  function openAnnouncementModal() {
+    const latestVersion = CHANGELOG.find((entry) => entry.version === APP_VERSION)?.version || APP_VERSION;
+    openModal(`
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal announcement-modal" role="dialog" aria-modal="true" aria-labelledby="announcementTitle" tabindex="-1">
+          <div class="modal-head">
+            <div>
+              <div class="modal-kicker">更新公告</div>
+              <h2 class="modal-title" id="announcementTitle">题炼更新日志</h2>
+              <p class="modal-desc">每次更新了什么，都记在这里。当前版本 v${esc(latestVersion)}。</p>
+            </div>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">${icon('x')}</button>
+          </div>
+          <div class="announcement-list">
+            ${CHANGELOG.map(
+              (entry, index) => `
+                <article class="announcement-item ${index === 0 ? 'is-latest' : ''}">
+                  <div class="announcement-item-head">
+                    <span class="announcement-version">v${esc(entry.version)}</span>
+                    <time datetime="${esc(entry.date)}">${esc(entry.date)}</time>
+                    ${index === 0 ? '<span class="announcement-new">最新</span>' : ''}
+                  </div>
+                  <h3>${esc(entry.title)}</h3>
+                  <ul>${entry.items.map((item) => `<li>${esc(item)}</li>`).join('')}</ul>
+                </article>
+              `,
+            ).join('')}
+          </div>
+          <div class="modal-actions">
+            <button class="btn btn-primary" type="button" data-action="close-modal" data-autofocus>${icon('check')}知道了</button>
+          </div>
+        </div>
+      </div>
+    `);
   }
 
   // ============================================================
@@ -1978,7 +2218,7 @@
       `;
     }
 
-    return `${hero}${statCards}${bankSection}${lowerSection}`;
+    return `${hero}${announcementBannerHtml()}${statCards}${bankSection}${lowerSection}`;
   }
 
   // ============================================================
@@ -5661,32 +5901,47 @@
 
   function quizOptionsHtml(question, draft, result) {
     const options = getDisplayOptions(question);
-    const correctIndex = getCorrectIndex(question);
-    const submittedIndex =
-      result && question.type === 'judge'
-        ? result.given === true
-          ? 0
-          : result.given === false
-            ? 1
-            : -1
-        : result
-          ? Number(result.given)
-          : -1;
+    const isMulti = question.type === 'multi';
+    const correctIndexes = new Set(
+      isMulti
+        ? Array.isArray(question.answer)
+          ? question.answer
+          : []
+        : [getCorrectIndex(question)].filter((index) => index >= 0),
+    );
+    const submittedIndexes = new Set();
+    if (result) {
+      if (question.type === 'judge') {
+        const index = result.given === true ? 0 : result.given === false ? 1 : -1;
+        if (index >= 0) submittedIndexes.add(index);
+      } else if (question.type === 'single') {
+        const index = Number(result.given);
+        if (Number.isInteger(index) && index >= 0 && index < options.length) submittedIndexes.add(index);
+      } else if (isMulti && Array.isArray(result.given)) {
+        for (const value of result.given) {
+          const index = Number(value);
+          if (Number.isInteger(index) && index >= 0 && index < options.length) submittedIndexes.add(index);
+        }
+      }
+    }
 
     return options
       .map((text, index) => {
         const value = question.type === 'judge' ? index === 0 : index;
+        const draftSelected = isMulti
+          ? Array.isArray(draft) && draft.some((item) => Number(item) === index)
+          : question.type === 'judge'
+            ? draft === value
+            : draft === index;
         const classes = ['option'];
         if (result) {
-          if (index === correctIndex) classes.push('is-correct');
-          else if (index === submittedIndex) classes.push('is-wrong');
+          if (correctIndexes.has(index)) classes.push('is-correct');
+          else if (submittedIndexes.has(index)) classes.push('is-wrong');
           else classes.push('is-dimmed');
-        } else {
-          const selected = question.type === 'judge' ? draft === value : draft === index;
-          if (selected) classes.push('is-selected');
-        }
+        } else if (draftSelected) classes.push('is-selected');
+        const pressed = result ? submittedIndexes.has(index) : draftSelected;
         return `
-          <button class="${classes.join(' ')}" type="button" data-action="select-option" data-value="${question.type === 'judge' ? String(value) : index}" ${result ? 'disabled' : ''} aria-pressed="${question.type === 'judge' ? draft === value : draft === index}">
+          <button class="${classes.join(' ')}" type="button" data-action="select-option" data-value="${question.type === 'judge' ? String(value) : index}" ${result ? 'disabled' : ''} aria-pressed="${pressed}">
             <span class="option-key">${optionLetter(index)}</span>
             <span class="option-text">${esc(text)}</span>
           </button>
@@ -5717,10 +5972,13 @@
 
   function quizFootnoteHtml(question, result) {
     if (ui.quiz?.mode === 'exam') {
-      return `${icon('keyboard')} ← → 切换题目 · Enter 下一题 · 可随时交卷`;
+      return question.type === 'multi'
+        ? `${icon('keyboard')} 多选题：可选多个选项 · ← → 切换题目 · Enter 下一题`
+        : `${icon('keyboard')} ← → 切换题目 · Enter 下一题 · 可随时交卷`;
     }
     if (result) return `${icon('keyboard')} 按 Enter 进入下一题`;
     if (question.type === 'fill') return `${icon('keyboard')} 输入答案后按 Enter 提交`;
+    if (question.type === 'multi') return `${icon('keyboard')} 多选题：点击或按 A-F 选择多个选项，按 Enter 提交`;
     return `${icon('keyboard')} 按 A / B / C / D 选择，按 Enter 提交`;
   }
 
@@ -5770,6 +6028,11 @@
           <label class="fill-label" for="fillAnswerInput">你的答案</label>
           <input class="fill-input" id="fillAnswerInput" type="text" value="${esc(value ?? '')}" placeholder="在这里输入答案" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="填写答案" ${result ? 'disabled' : ''}>
         </div>
+      `;
+    } else if (question.type === 'multi') {
+      answerArea = `
+        <div class="quiz-multi-hint">${icon('info')}<span>多选题：选出所有正确选项；少选、多选或选错均不得分。</span></div>
+        <div class="quiz-options is-multi">${quizOptionsHtml(question, draft, result)}</div>
       `;
     } else {
       answerArea = `<div class="quiz-options">${quizOptionsHtml(question, draft, result)}</div>`;
@@ -5979,14 +6242,13 @@
     const question = getCurrentQuizQuestion();
     if (!question) return;
     if (quiz.results[question.id]) return;
-    const given = quiz.drafts[question.id];
+    const given = normalizeGivenAnswer(question, quiz.drafts[question.id]);
     if (!isAnswerProvided(given)) {
-      toast('请先选择或填写一个答案。', 'info');
+      toast(question.type === 'multi' ? '请至少选择一个选项。' : '请先选择或填写一个答案。', 'info');
       if (question.type === 'fill') $('#fillAnswerInput')?.focus();
       return;
     }
-    const safeGiven = question.type === 'fill' ? String(given).trim() : given;
-    quiz.results[question.id] = { given: safeGiven, isCorrect: isGivenCorrect(question, safeGiven) };
+    quiz.results[question.id] = { given, isCorrect: isGivenCorrect(question, given) };
     renderQuiz({ preserveScroll: true });
     requestAnimationFrame(() => {
       const feedback = $('.answer-feedback');
@@ -6000,6 +6262,20 @@
     const question = getCurrentQuizQuestion();
     if (!question || question.type === 'fill') return;
     if (quiz.mode === 'practice' && quiz.results[question.id]) return;
+    if (question.type === 'multi') {
+      const value = Number(rawValue);
+      const options = Array.isArray(question.options) ? question.options : [];
+      if (!Number.isInteger(value) || value < 0 || value >= options.length) return;
+      const current = Array.isArray(quiz.drafts[question.id]) ? quiz.drafts[question.id] : [];
+      const next = new Set(current.map((item) => Number(item)));
+      if (next.has(value)) next.delete(value);
+      else next.add(value);
+      quiz.drafts[question.id] = [...next]
+        .filter((index) => Number.isInteger(index) && index >= 0 && index < options.length)
+        .sort((a, b) => a - b);
+      renderQuiz({ preserveScroll: true });
+      return;
+    }
     let value;
     if (question.type === 'judge') {
       if (typeof rawValue === 'boolean') value = rawValue;
@@ -6076,11 +6352,11 @@
     const questions = getQuizQuestions();
     const answers = questions.map((question) => {
       const raw = quiz.mode === 'practice' ? quiz.results[question.id]?.given : quiz.drafts[question.id];
-      const provided = isAnswerProvided(raw);
-      const given = provided ? (question.type === 'fill' ? String(raw).trim() : raw) : null;
+      const given = normalizeGivenAnswer(question, raw);
+      const provided = isAnswerProvided(given);
       return {
         questionId: question.id,
-        given,
+        given: provided ? given : null,
         isCorrect: provided && isGivenCorrect(question, given),
       };
     });
@@ -6362,6 +6638,9 @@
       }
       case 'export-data':
         exportBackup();
+        break;
+      case 'open-announcements':
+        openAnnouncementModal();
         break;
       case 'trigger-import':
         $('#importFile')?.click();
@@ -6673,6 +6952,13 @@
       history.replaceState(null, '', '#/home');
     }
     renderRoute();
+    if (announcementSeenVersion() !== APP_VERSION) {
+      markAnnouncementsSeen();
+      setTimeout(() => {
+        if (ui.quiz || document.querySelector('.modal-backdrop') || $('#genOverlay') || $('#fileExtractOverlay')) return;
+        openAnnouncementModal();
+      }, 400);
+    }
     if (loaded.warning) {
       setTimeout(() => toast(loaded.warning, 'error', 7500), 400);
     }

@@ -9,7 +9,7 @@
 (function () {
   'use strict';
 
-  const TYPE_ORDER = ['single', 'judge', 'fill'];
+  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill'];
   const MAX_QUESTION_COUNT = 100;
 
   const BAD_EDGE = new Set(
@@ -58,7 +58,7 @@
 
   function allocateTypes(count, types) {
     const allowed = TYPE_ORDER.filter((type) => types.includes(type));
-    const quotas = { single: 0, judge: 0, fill: 0 };
+    const quotas = { single: 0, multi: 0, judge: 0, fill: 0 };
     if (!allowed.length) return quotas;
     const base = Math.floor(count / allowed.length);
     let remainder = count % allowed.length;
@@ -507,12 +507,12 @@
         ? Math.floor((facts.length * typeIndex) / Math.max(1, allowedTypes.length))
         : 0;
       return rotate(shuffledFacts, offset).filter((fact) =>
-        type === 'judge' ? factIsJudgeWorthy(fact.sentence) : fact.terms.length > 0,
+        type === 'judge' || type === 'multi' ? factIsJudgeWorthy(fact.sentence) : fact.terms.length > 0,
       );
     }
 
-    const pools = { single: [], judge: [], fill: [] };
-    const labels = { single: 'single', judge: 'judge', fill: 'fill' };
+    const pools = { single: [], multi: [], judge: [], fill: [] };
+    const labels = { single: 'single', multi: 'multi', judge: 'judge', fill: 'fill' };
 
     // 每种题型、每句话最多取两个候选。先遍历完全部句子，再打乱候选顺序，
     // 否则题量较少时会被前几句话“吃满”，后面的资料永远轮不到。
@@ -560,6 +560,50 @@
         }
       }
       pools.single = shuffle(pools.single);
+    }
+
+    if (types.includes('multi')) {
+      const orderedFacts = factsForType('multi').filter((fact) => factIsJudgeWorthy(fact.sentence));
+      const trueChoices = orderedFacts
+        .filter((fact) => fact.sentence.length >= 10 && fact.sentence.length <= 160)
+        .map((fact) => ({ text: fact.sentence, fact }));
+      const falseChoices = orderedFacts
+        .map((fact) => ({ text: makeFalseStatement(fact.sentence), fact }))
+        .filter((item) => item.text && item.text.length >= 8 && item.text.length <= 160 && item.text !== item.fact.sentence);
+      if (trueChoices.length >= 2 && falseChoices.length >= 2) {
+        const seenCombinations = new Set();
+        const maxCandidates = poolLimit + 8;
+        const rounds = Math.max(trueChoices.length, falseChoices.length) * 3;
+        for (let i = 0; i < rounds && pools.multi.length < maxCandidates; i += 1) {
+          const firstTrue = trueChoices[i % trueChoices.length];
+          const secondTrue = trueChoices[(i + 1) % trueChoices.length];
+          const firstFalse = falseChoices[i % falseChoices.length];
+          const secondFalse = falseChoices[(i + 1) % falseChoices.length];
+          if (firstTrue.fact.index === secondTrue.fact.index) continue;
+          const texts = [firstTrue.text, secondTrue.text, firstFalse.text, secondFalse.text];
+          if (new Set(texts).size !== texts.length) continue;
+          const combinationKey = `${firstTrue.fact.index}|${secondTrue.fact.index}|${firstFalse.fact.index}|${secondFalse.fact.index}`;
+          if (seenCombinations.has(combinationKey)) continue;
+          seenCombinations.add(combinationKey);
+          const options = shuffle(texts);
+          const answer = options
+            .map((text, index) => (text === firstTrue.text || text === secondTrue.text ? index : -1))
+            .filter((index) => index >= 0)
+            .sort((a, b) => a - b);
+          if (answer.length !== 2) continue;
+          const topic = firstTrue.fact.terms?.[0]?.term || firstTrue.fact.sentence.slice(0, 12);
+          pools.multi.push({
+            type: 'multi',
+            stem: `根据资料，围绕「${topic}」的内容，以下哪些说法是正确的？（多选）`,
+            options,
+            answer,
+            explanation: `原文：${firstTrue.fact.sentence} ${secondTrue.fact.sentence} 其余选项与原文不符。`,
+            _sentence: firstTrue.fact.sentence,
+            _concept: `${firstTrue.fact.index}|${secondTrue.fact.index}|multi|${i}`,
+          });
+        }
+        pools.multi = shuffle(pools.multi);
+      }
     }
 
     if (types.includes('judge')) {

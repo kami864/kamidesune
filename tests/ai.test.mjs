@@ -430,6 +430,56 @@ check(appendCalls === 2 && appendPromptHasExisting, '分批追加出题时每一
 check(appended.questions.length === 21, '分批追加出题的题目合并完整');
 check(appended.description.includes('共 21 道题'), '追加出题使用最终题目总数');
 
+console.log('7. 多选题');
+const fourTypeMessages = AI.buildQuestionMessages({
+  prompt: '数据结构',
+  title: '多选题测试',
+  count: 5,
+  types: ['single', 'multi', 'judge', 'fill'],
+  difficulty: 'medium',
+});
+const fourTypeText = fourTypeMessages.map((message) => message.content).join('\n');
+check(
+  fourTypeText.includes('单选题 2 道') && fourTypeText.includes('多选题 1 道') && fourTypeText.includes('判断题 1 道') && fourTypeText.includes('填空题 1 道'),
+  '四种题型的配额正确',
+);
+check(fourTypeText.includes('"type":"multi"') && fourTypeText.includes('"answer":[0,2]'), '提示词包含多选题 JSON 示例');
+check(fourTypeText.includes('至少包含 2 个正确下标') && fourTypeText.includes('至少 2 个正确选项'), '提示词明确多选题的答案规则');
+
+const multiRaw = {
+  type: 'multi',
+  stem: '以下哪些是偶数？',
+  options: ['A. 2', 'B. 3', 'C. 4', 'D. 5'],
+  answer: [0, 2],
+  explanation: '2 和 4 是偶数。',
+};
+const normalizedMulti = AI.normalizeQuestion(multiRaw, ['multi']);
+check(normalizedMulti?.type === 'multi' && normalizedMulti.options.join(',') === '2,3,4,5', '多选题归一化并移除选项前缀');
+check(normalizedMulti?.answer.join(',') === '0,2', '多选题保留正确选项下标');
+const multiByLetters = AI.normalizeQuestion(
+  { type: '多选题', stem: '以下哪些是偶数？', options: ['2', '3', '4', '5'], answer: ['A', 'C'] },
+  ['multi'],
+);
+check(multiByLetters?.answer.join(',') === '0,2', '多选题支持字母数组答案');
+const multiByString = AI.normalizeQuestion(
+  { type: 'multiple_answers', stem: '以下哪些是偶数？', options: ['2', '3', '4', '5'], answer: 'A、C' },
+  ['multi'],
+);
+check(multiByString?.answer.join(',') === '0,2', '多选题兼容常见类型名与字符串答案');
+const multiByText = AI.normalizeQuestion(
+  { type: 'multi', stem: '以下哪些是水果？', options: ['苹果', '石头', '橘子', '木头'], answer: ['橘子', '苹果'] },
+  ['multi'],
+);
+check(multiByText?.answer.join(',') === '0,2', '多选题支持按选项文本匹配并排序');
+check(AI.normalizeQuestion({ ...multiRaw, answer: [0] }, ['multi']) === null, '只有一个正确选项时不识别为多选题');
+check(AI.normalizeQuestion({ ...multiRaw, answer: [0, 1, 2, 3] }, ['multi']) === null, '所有选项都正确时不识别为多选题');
+check(AI.normalizeQuestion(multiRaw, ['single']) === null, '未选择的题型不会被保留');
+const multiFiltered = AI.normalizeAiQuestions(
+  [multiRaw, { type: 'single', stem: '不允许的单选题', options: ['A', 'B', 'C', 'D'], answer: 0 }],
+  ['multi'],
+);
+check(multiFiltered.length === 1 && multiFiltered[0].type === 'multi', '多选题按允许题型筛选');
+
 console.log('');
 if (failures) {
   console.error(`共 ${failures} 项失败。`);

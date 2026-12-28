@@ -41,6 +41,18 @@ function validateQuestion(question, allowedTypes) {
     if (!Array.isArray(question.answer) || !question.answer.length) return '填空题没有答案';
     if (!question.stem.includes('____')) return '填空题题干缺少横线';
   }
+  if (question.type === 'multi') {
+    if (!Array.isArray(question.options) || question.options.length < 3 || question.options.length > 6) return '多选选项数量异常';
+    if (new Set(question.options).size !== question.options.length) return '多选选项重复';
+    if (!Array.isArray(question.answer) || question.answer.length < 2 || question.answer.length >= question.options.length) {
+      return '多选答案数量异常';
+    }
+    if (new Set(question.answer).size !== question.answer.length) return '多选答案重复';
+    if (question.answer.some((index) => !Number.isInteger(index) || index < 0 || index >= question.options.length)) {
+      return '多选答案下标无效';
+    }
+    if (!question.stem.includes('多选')) return '多选题题干缺少标识';
+  }
   return '';
 }
 
@@ -193,6 +205,28 @@ check(
   bigResult.questions.every((question) => !validateQuestion(question, ['single', 'judge', 'fill'])),
   '100 道题全部通过结构和答案校验',
 );
+
+console.log('8. 多选题');
+const fourTypeQuotas = generator.allocateTypes(10, ['single', 'multi', 'judge', 'fill']);
+check(
+  fourTypeQuotas.single === 3 && fourTypeQuotas.multi === 3 && fourTypeQuotas.judge === 2 && fourTypeQuotas.fill === 2,
+  '四种题型平均分配配额',
+);
+const multiOnly = generator.generateFromLocalMaterial({
+  material: sample,
+  count: 4,
+  types: ['multi'],
+});
+check(multiOnly.questions.length > 0 && multiOnly.questions.every((question) => question.type === 'multi'), '仅多选也能生成题目');
+check(multiOnly.questions.every((question) => !validateQuestion(question, ['multi'])), '多选题结构合法');
+check(multiOnly.questions.every((question) => question.options.length === 4 && question.answer.length === 2), '多选题包含 2 个正确选项与 2 个干扰项');
+const mixedMulti = generator.generateFromLocalMaterial({
+  material: sample,
+  count: 12,
+  types: ['single', 'multi', 'judge', 'fill'],
+});
+check(mixedMulti.questions.some((question) => question.type === 'multi'), '混合出题时包含多选题');
+check(mixedMulti.questions.every((question) => !validateQuestion(question, ['single', 'multi', 'judge', 'fill'])), '混合出题全部通过校验');
 
 console.log('');
 if (failures) {

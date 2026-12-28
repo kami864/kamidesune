@@ -6,8 +6,8 @@
 (function () {
   'use strict';
 
-  const TYPE_ORDER = ['single', 'judge', 'fill'];
-  const TYPE_LABELS = { single: '单选题', judge: '判断题', fill: '填空题' };
+  const TYPE_ORDER = ['single', 'multi', 'judge', 'fill'];
+  const TYPE_LABELS = { single: '单选题', multi: '多选题', judge: '判断题', fill: '填空题' };
   const DIFFICULTY_LABELS = { easy: '简单', medium: '中等', hard: '困难' };
   const MAX_QUESTION_COUNT = 100;
   const MAX_BATCH_SIZE = 20;
@@ -36,7 +36,7 @@
 
   function allocateTypes(count, types) {
     const allowed = TYPE_ORDER.filter((type) => types.includes(type));
-    const quotas = { single: 0, judge: 0, fill: 0 };
+    const quotas = { single: 0, multi: 0, judge: 0, fill: 0 };
     if (!allowed.length) return quotas;
     const base = Math.floor(count / allowed.length);
     let remainder = count % allowed.length;
@@ -500,6 +500,11 @@
         '{"type":"single","stem":"题干","options":["选项A","选项B","选项C","选项D"],"answer":0,"explanation":"解析"}',
       );
     }
+    if (allowedTypes.includes('multi')) {
+      schemaItems.push(
+        '{"type":"multi","stem":"多选题题干","options":["选项A","选项B","选项C","选项D"],"answer":[0,2],"explanation":"解析"}',
+      );
+    }
     if (allowedTypes.includes('judge')) {
       schemaItems.push(
         '{"type":"judge","stem":"判断题题干","answer":true,"explanation":"解析"}',
@@ -517,6 +522,11 @@
         '- single：options 恰好 4 个选项；answer 是正确选项在 options 中的下标，从 0 开始（0 表示第一个选项）；不要使用“以上都对”“以上都不对”之类的选项。',
       );
     }
+    if (allowedTypes.includes('multi')) {
+      typeNotes.push(
+        '- multi：options 为 4 到 6 个选项；answer 是正确选项下标组成的数组，从 0 开始，按升序排列；至少包含 2 个正确下标，并且至少保留 1 个错误选项；不要使用“以上都对”“以上都不对”之类的选项。',
+      );
+    }
     if (allowedTypes.includes('judge')) {
       typeNotes.push('- judge：answer 只能是 true 或 false，不要写成“对/错”或字符串。');
     }
@@ -530,7 +540,7 @@
       '你是一位严谨、经验丰富的中文命题老师。',
       '你的任务是围绕用户提供的题目、主题、知识点或课程文件，命制可用于反复练习的题目。',
       '如果用户提供的是从课程文件中提取的资料，请先判断它属于哪门课程，再围绕该课程的核心知识点和资料内容出题。',
-      '你必须保证知识准确、题干清楚无歧义、答案唯一。',
+      '你必须保证知识准确、题干清楚无歧义、答案明确；多选题可以有多个正确选项。',
       '你只输出一个严格合法的 JSON 对象，不输出 Markdown 代码块、注释或任何额外说明。',
     ].join('\n');
 
@@ -559,21 +569,23 @@
           '2. 题目必须准确、清晰，覆盖资料中的不同知识点，避免多道题只是换一种说法重复考查同一个点。',
           '3. 如果文件是试卷、习题或讲义，不要只复述原题；要围绕该课程的核心概念和资料中的知识点重新命题。',
           '4. 单选题必须恰好有 4 个选项，且只有一个正确选项；不要使用“以上都对”“以上都不对”这类选项。',
-          '5. 判断题的陈述必须明确，答案为 true 或 false。',
-          '6. 填空题每题只挖一个空，用 ____ 表示；答案要简短、唯一，可给出可接受的同义答案。',
-          '7. 解析简洁说明正确答案的理由，或指出常见误区。',
-          '8. 不要编造资料中没有依据的事实；如果资料不足以支持相应数量，就生成你能保证准确的题目，不要用低质量题目凑数。',
-          '9. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
+          '5. 多选题必须有 4 到 6 个选项，至少 2 个正确选项、至少 1 个错误选项；answer 是正确选项下标组成的数组，按升序排列；不要使用“以上都对”“以上都不对”这类选项。',
+          '6. 判断题的陈述必须明确，答案为 true 或 false。',
+          '7. 填空题每题只挖一个空，用 ____ 表示；答案要简短、唯一，可给出可接受的同义答案。',
+          '8. 解析简洁说明正确答案的理由，或指出常见误区。',
+          '9. 不要编造资料中没有依据的事实；如果资料不足以支持相应数量，就生成你能保证准确的题目，不要用低质量题目凑数。',
+          '10. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
         ]
       : [
           '1. 题目必须准确、清晰，覆盖输入内容中的不同知识点，避免多道题只是换一种说法重复考查同一个点。',
           '2. 如果用户输入的是一道题或一个问题，请围绕它涉及的核心概念扩展成一套题，而不是只考原题本身。',
           '3. 单选题必须恰好有 4 个选项，且只有一个正确选项；不要使用“以上都对”“以上都不对”这类选项。',
-          '4. 判断题的陈述必须明确，答案为 true 或 false。',
-          '5. 填空题每题只挖一个空，用 ____ 表示；答案要简短、唯一，可给出可接受的同义答案。',
-          '6. 解析简洁说明正确答案的理由，或指出常见误区。',
-          '7. 不要编造输入中无法确定的事实；如果输入内容不足以支持相应数量的题目，就生成你能保证准确的题目，不要用低质量题目凑数。',
-          '8. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
+          '4. 多选题必须有 4 到 6 个选项，至少 2 个正确选项、至少 1 个错误选项；answer 是正确选项下标组成的数组，按升序排列；不要使用“以上都对”“以上都不对”这类选项。',
+          '5. 判断题的陈述必须明确，答案为 true 或 false。',
+          '6. 填空题每题只挖一个空，用 ____ 表示；答案要简短、唯一，可给出可接受的同义答案。',
+          '7. 解析简洁说明正确答案的理由，或指出常见误区。',
+          '8. 不要编造输入中无法确定的事实；如果输入内容不足以支持相应数量的题目，就生成你能保证准确的题目，不要用低质量题目凑数。',
+          '9. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
         ];
 
     const existingLines = [];
@@ -857,6 +869,14 @@
   function normalizeType(rawType) {
     const value = String(rawType || '').trim().toLowerCase();
     if (!value) return '';
+    if (
+      value.includes('多选') ||
+      value.includes('多项') ||
+      value.includes('不定项') ||
+      ['multi', 'multi_choice', 'multiple_select', 'multiple_selection', 'multi_select', 'multi_answer', 'multiple_answers', 'checkbox'].includes(value)
+    ) {
+      return 'multi';
+    }
     if (value.includes('单选') || ['single', 'single_choice', 'choice', 'mcq'].includes(value)) return 'single';
     if (value.includes('判断') || ['judge', 'true_false', 'truefalse', 'tf', 'boolean'].includes(value)) return 'judge';
     if (value.includes('填空') || ['fill', 'blank', 'fill_blank', 'cloze', 'completion'].includes(value)) return 'fill';
@@ -936,11 +956,77 @@
     return -1;
   }
 
+  function parseMultiAnswer(rawQuestion, optionTexts, originalOptions) {
+    let rawAnswer =
+      rawQuestion.answer ??
+      rawQuestion.correct_answer ??
+      rawQuestion.correctAnswer ??
+      rawQuestion.correct ??
+      rawQuestion.right ??
+      rawQuestion.correct_answers ??
+      rawQuestion.answers;
+    if (rawAnswer && typeof rawAnswer === 'object' && !Array.isArray(rawAnswer)) {
+      rawAnswer =
+        rawAnswer.indexes ??
+        rawAnswer.indices ??
+        rawAnswer.answers ??
+        rawAnswer.answer ??
+        rawAnswer.values ??
+        rawAnswer.value ??
+        rawAnswer.text ??
+        rawAnswer.index ??
+        '';
+    }
+
+    let items = [];
+    if (Array.isArray(rawAnswer)) items = rawAnswer.slice();
+    else if (typeof rawAnswer === 'number') items = [rawAnswer];
+    else if (typeof rawAnswer === 'string') {
+      const text = rawAnswer.trim();
+      if (/^[A-Fa-f](?:\s*[,，、;；/]?\s*[A-Fa-f])+$/.test(text)) items = text.match(/[A-Fa-f]/g) || [];
+      else if (/^\d(?:\s*[,，、;；/]?\s*\d)+$/.test(text)) items = text.match(/\d/g) || [];
+      else if (text) items = text.split(/[,，、;；/\s]+/).map((item) => item.trim()).filter(Boolean);
+    } else if (rawAnswer !== undefined && rawAnswer !== null) items = [rawAnswer];
+
+    const indexes = [];
+    for (let item of items) {
+      if (item && typeof item === 'object') item = item.index ?? item.answer ?? item.value ?? item.text ?? '';
+      if (typeof item === 'number' && Number.isInteger(item)) {
+        indexes.push(item);
+        continue;
+      }
+      const value = String(item ?? '').trim();
+      if (!value) continue;
+      if (/^[A-Fa-f]$/.test(value)) {
+        indexes.push(value.toUpperCase().charCodeAt(0) - 65);
+        continue;
+      }
+      if (/^\d+$/.test(value)) {
+        indexes.push(Number(value));
+        continue;
+      }
+      const normalized = normalizeForMatch(value);
+      let found = -1;
+      for (let i = 0; i < optionTexts.length; i += 1) {
+        if (normalizeForMatch(optionTexts[i]) === normalized || normalizeForMatch(originalOptions[i] ?? '') === normalized) {
+          found = i;
+          break;
+        }
+      }
+      if (found >= 0) indexes.push(found);
+    }
+
+    return [...new Set(indexes.filter((index) => Number.isInteger(index) && index >= 0 && index < originalOptions.length))].sort((a, b) => a - b);
+  }
+
   function normalizeQuestion(raw, allowedTypes) {
     if (!raw || typeof raw !== 'object') return null;
     let type = normalizeType(raw.type);
     if (!type) {
-      if (Array.isArray(raw.options)) type = 'single';
+      if (Array.isArray(raw.options)) {
+        const inferredAnswer = raw.answer ?? raw.correct_answer ?? raw.correctAnswer ?? raw.correct;
+        type = Array.isArray(inferredAnswer) && inferredAnswer.length > 1 ? 'multi' : 'single';
+      }
       else if (typeof raw.answer === 'boolean') type = 'judge';
       else if (Array.isArray(raw.answer)) type = 'fill';
     }
@@ -979,6 +1065,42 @@
         stem,
         options: finalOptions,
         answer: correctMappedIndex,
+        explanation,
+      };
+    }
+
+    if (type === 'multi') {
+      let rawOptions = raw.options ?? raw.choices ?? raw.answers;
+      if (!Array.isArray(rawOptions) && rawOptions && typeof rawOptions === 'object') {
+        rawOptions = Object.values(rawOptions);
+      }
+      if (!Array.isArray(rawOptions)) return null;
+      const originalOptions = rawOptions.map(normalizeOptionText);
+      const answerIndexes = parseMultiAnswer(raw, originalOptions, originalOptions);
+      if (answerIndexes.length < 2) return null;
+
+      const mapped = originalOptions
+        .map((text, index) => ({ text, index }))
+        .filter((item) => item.text);
+      if (mapped.length < 3 || mapped.length > 6) return null;
+      const finalOptions = mapped.map((item) => item.text);
+      if (new Set(finalOptions).size !== finalOptions.length) return null;
+
+      const finalAnswers = [
+        ...new Set(
+          answerIndexes
+            .map((originalIndex) => mapped.findIndex((item) => item.index === originalIndex))
+            .filter((index) => index >= 0),
+        ),
+      ].sort((a, b) => a - b);
+      if (finalAnswers.length < 2 || finalAnswers.length >= finalOptions.length) return null;
+
+      return {
+        id: localId('q'),
+        type: 'multi',
+        stem,
+        options: finalOptions,
+        answer: finalAnswers,
         explanation,
       };
     }

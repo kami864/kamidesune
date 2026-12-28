@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const HOST = '127.0.0.1';
 const APP_NAME = '题炼';
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 
 const argv = process.argv.slice(2);
 const noOpen = argv.includes('--no-open');
