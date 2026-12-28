@@ -9,7 +9,7 @@
   const AI = globalThis.TilianAI;
   const Extractor = globalThis.TilianExtractor;
 
-  const APP_VERSION = '1.3.0';
+  const APP_VERSION = '1.4.0';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const TYPE_ORDER = ['single', 'judge', 'fill'];
@@ -19,6 +19,7 @@
     banks: '我的题库',
     new: '新建题库',
     bank: '题库详情',
+    courses: '课程知识地图',
     wrong: '错题本',
     stats: '数据统计',
     settings: 'AI 设置',
@@ -125,7 +126,7 @@
   const SCORE_RING_RADIUS = 68;
   const SCORE_RING_CIRCUMFERENCE = 2 * Math.PI * SCORE_RING_RADIUS;
 
-  let state = { version: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), banks: [], attempts: [] };
+  let state = { version: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), banks: [], attempts: [], courseMaps: [] };
   let settings = defaultSettings();
   const runtime = { proxy: false, fileMode: location.protocol === 'file:', checked: false };
   const ui = {
@@ -134,6 +135,10 @@
     genTimer: null,
     genProgressText: '',
     aiAnalysisBusy: new Set(),
+    courseMapId: '',
+    courseMapBusy: false,
+    courseMapBusyCourse: '',
+    courseMapAbort: null,
     fileExtractTimer: null,
     generating: false,
     confirmAction: null,
@@ -543,6 +548,20 @@
     };
   }
 
+  function sanitizeCourseMap(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const course = typeof raw.course === 'string' ? raw.course.trim().slice(0, 60) : '';
+    if (!course) return null;
+    const normalized = AI.normalizeKnowledgeAnalysis(raw, course);
+    if (!normalized) return null;
+    return {
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : uid('map'),
+      ...normalized,
+      course,
+      generatedAt: validIso(raw.generatedAt) || new Date().toISOString(),
+    };
+  }
+
   function sanitizeWeakAnalysis(raw) {
     const normalized = AI.normalizeWeakAnalysis(raw);
     if (!normalized) return null;
@@ -661,12 +680,27 @@
       const attempt = sanitizeAttempt(item, bankMap);
       if (attempt) attempts.push(attempt);
     }
+    const courseMaps = [];
+    const usedMapIds = new Set();
+    const usedMapCourses = new Set();
+    for (const item of Array.isArray(raw.courseMaps) ? raw.courseMaps : []) {
+      const map = sanitizeCourseMap(item);
+      if (!map) continue;
+      const courseKey = normalizeForCompare(map.course);
+      if (!courseKey || usedMapCourses.has(courseKey)) continue;
+      usedMapCourses.add(courseKey);
+      if (usedMapIds.has(map.id)) map.id = uid('map');
+      usedMapIds.add(map.id);
+      courseMaps.push(map);
+      if (courseMaps.length >= 24) break;
+    }
     return {
       version: 1,
       createdAt: validIso(raw.createdAt) || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       banks,
       attempts,
+      courseMaps,
     };
   }
 
@@ -735,6 +769,7 @@
       updatedAt: new Date().toISOString(),
       banks: [createDemoBank()],
       attempts: [],
+      courseMaps: [],
     };
   }
 
@@ -777,6 +812,7 @@
           updatedAt: state.updatedAt,
           banks: state.banks,
           attempts: state.attempts,
+          courseMaps: state.courseMaps || [],
         }),
       );
       return true;
@@ -1881,6 +1917,7 @@
           <p class="bank-hero-desc">${esc(bank.description || '这个题库还没有简介。')}</p>
           <div class="bank-hero-actions">
             <button class="btn btn-primary" type="button" data-action="start-quiz" data-bank="${esc(bank.id)}" data-source="all">${icon('play')}开始测验</button>
+            <button class="btn btn-accent" type="button" data-action="expand-bank" data-bank="${esc(bank.id)}">${icon('plus')}继续加题</button>
             ${wrongCount ? `<button class="btn btn-accent" type="button" data-action="start-quiz" data-bank="${esc(bank.id)}" data-source="wrong">${icon('alert')}只练错题 ${wrongCount}</button>` : ''}
             <button class="btn btn-ghost" type="button" data-action="rename-bank" data-bank="${esc(bank.id)}">${icon('edit')}重命名</button>
             <button class="btn btn-danger-ghost" type="button" data-action="delete-bank" data-bank="${esc(bank.id)}">${icon('trash')}删除</button>
@@ -2141,6 +2178,566 @@
     } finally {
       ui.aiAnalysisBusy.delete(key);
       setAnalysisBusy('knowledge', bankId, false);
+    }
+  }
+
+  // ============================================================
+  // 课程知识地图与继续加题
+  // ============================================================
+  const COURSE_MAP_EXAMPLES = ['高等数学', '线性代数', '概率论与数理统计', '数据结构', '大学物理'];
+  const COURSE_MAP_MAX = 24;
+
+  function courseMapKey(course) {
+    return normalizeForCompare(String(course || ''));
+  }
+
+  function getCourseMap(mapId) {
+    return (state.courseMaps || []).find((map) => map.id === mapId) || null;
+  }
+
+  function currentCourseMap() {
+    const maps = Array.isArray(state.courseMaps) ? state.courseMaps : [];
+    if (!maps.length) return null;
+    return maps.find((map) => map.id === ui.courseMapId) || maps[0];
+  }
+
+  function setCourseMapBusy(busy, courseLabel = '') {
+    ui.courseMapBusy = busy;
+    ui.courseMapBusyCourse = busy ? courseLabel : '';
+    const button = $('#courseMapGenerateBtn');
+    const input = $('#courseMapName');
+    const status = $('#courseMapStatus');
+    const statusText = $('#courseMapStatusText');
+    if (input) input.disabled = busy;
+    if (button) {
+      button.disabled = busy;
+      button.classList.toggle('is-busy', busy);
+      button.setAttribute('aria-busy', String(busy));
+      const label = $('.ai-analyze-label', button);
+      if (label) label.textContent = busy ? 'AI 生成中…' : 'AI 生成知识地图';
+    }
+    if (status) status.classList.toggle('hidden', !busy);
+    if (statusText && busy) statusText.textContent = `AI 正在梳理「${courseLabel}」的知识结构…`;
+  }
+
+  function courseMapPanelHtml(map) {
+    const points = Array.isArray(map.knowledgePoints) ? map.knowledgePoints : [];
+    const path = Array.isArray(map.learningPath) ? map.learningPath : [];
+    const focus = Array.isArray(map.examFocus) ? map.examFocus : [];
+    return `
+      <section class="ai-panel course-map-panel" id="courseMapResult" data-course-map="${esc(map.id)}">
+        <div class="ai-panel-head">
+          <div class="ai-panel-heading">
+            <span class="ai-kicker">${icon('layers')} AI COURSE KNOWLEDGE MAP</span>
+            <h2>${esc(map.course)} · 知识地图</h2>
+            <p>共 ${points.length} 个核心知识点${map.generatedAt ? ` · 生成于 ${esc(formatDateTime(map.generatedAt))}` : ''}</p>
+          </div>
+          <div class="ai-panel-actions">
+            <button class="btn btn-ghost btn-sm" type="button" data-action="delete-course-map" data-map="${esc(map.id)}">${icon('trash')}删除地图</button>
+          </div>
+        </div>
+        <div class="ai-panel-body">
+          ${map.overview ? `<p class="analysis-overview">${esc(map.overview)}</p>` : ''}
+          <div class="course-point-grid">
+            ${points
+              .map((point, index) => {
+                const importance = KNOWLEDGE_IMPORTANCE_META[point.importance] || KNOWLEDGE_IMPORTANCE_META.medium;
+                const difficulty = DIFFICULTY_META[point.difficulty] || DIFFICULTY_META.medium;
+                return `
+                  <article class="course-point-card is-${esc(point.importance || 'medium')}">
+                    <div class="knowledge-point-head">
+                      <span class="knowledge-index">${pad2(index + 1)}</span>
+                      <strong>${esc(point.name)}</strong>
+                    </div>
+                    <div class="knowledge-tags">
+                      <span class="analysis-level is-${esc(point.importance || 'medium')}">${esc(importance.label)}</span>
+                      <span class="analysis-level is-soft">${esc(difficulty.label)}</span>
+                    </div>
+                    ${point.summary ? `<p>${esc(point.summary)}</p>` : ''}
+                    ${point.tip ? `<div class="knowledge-tip">${icon('lightbulb')}<span>${esc(point.tip)}</span></div>` : ''}
+                    <div class="course-point-actions">
+                      <button class="ai-analyze-btn course-point-btn" type="button" data-action="generate-from-point" data-map="${esc(map.id)}" data-point-index="${index}">
+                        ${icon('sparkles')}<span class="ai-analyze-label">用这个知识点出题</span>
+                      </button>
+                    </div>
+                  </article>
+                `;
+              })
+              .join('')}
+          </div>
+          ${
+            path.length
+              ? `<div class="analysis-block">
+                  <h4 class="analysis-block-title">${icon('layers')} 学习路径</h4>
+                  <ol class="analysis-steps">${path.map((step) => `<li>${esc(step)}</li>`).join('')}</ol>
+                </div>`
+              : ''
+          }
+          ${
+            focus.length
+              ? `<div class="analysis-block">
+                  <h4 class="analysis-block-title">${icon('target')} 常见考点与易错点</h4>
+                  <div class="analysis-chips">${focus.map((item) => `<span>${esc(item)}</span>`).join('')}</div>
+                </div>`
+              : ''
+          }
+          <p class="analysis-disclaimer">${icon('info')} 知识地图由 AI 根据课程名称生成，属于通用学习框架，请以教材和课程大纲为准。</p>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderCoursesPage() {
+    const maps = Array.isArray(state.courseMaps) ? state.courseMaps : [];
+    const current = currentCourseMap();
+    if (current && !ui.courseMapBusy) ui.courseMapId = current.id;
+    const busy = Boolean(ui.courseMapBusy);
+    const inputValue = busy ? ui.courseMapBusyCourse : current?.course || '';
+    const head = renderPageHead({
+      eyebrow: `${icon('sparkles')} AI 课程知识地图`,
+      title: '输入课程名，先看清整门课。',
+      desc: 'AI 会梳理这门课需要学习的核心知识点、学习路径与常见考点；你可以从任意知识点直接生成题库，也可以继续给已有题库加题。',
+    });
+    const savedRow = maps.length
+      ? `<div class="course-map-saved" aria-label="已保存的课程知识地图">
+          <span class="example-label">已保存</span>
+          <div class="course-map-chips">
+            ${maps
+              .map(
+                (map) => `<button class="course-map-chip ${map.id === current?.id ? 'is-active' : ''}" type="button" data-action="select-course-map" data-map="${esc(map.id)}" aria-pressed="${map.id === current?.id}">
+                  ${icon('book')}<span>${esc(map.course)}</span><small>${map.knowledgePoints.length} 个知识点</small>
+                </button>`,
+              )
+              .join('')}
+          </div>
+        </div>`
+      : '';
+    const form = `
+      <form class="form-card course-map-form" id="courseMapForm" novalidate>
+        <div class="field">
+          <label class="field-label" for="courseMapName">课程名称 <small>例如：高等数学、数据结构、大学物理</small></label>
+          <div class="course-map-input-row">
+            <input class="field-input" id="courseMapName" name="course" type="text" maxlength="60" placeholder="输入课程名称，例如：高等数学" value="${esc(inputValue)}" autocomplete="off" ${busy ? 'disabled' : ''}>
+            <button class="btn btn-primary course-map-submit" type="submit" id="courseMapGenerateBtn" ${busy ? 'disabled' : ''} aria-busy="${busy}">
+              ${icon('sparkles')}<span class="ai-analyze-label">${busy ? 'AI 生成中…' : 'AI 生成知识地图'}</span>
+            </button>
+          </div>
+        </div>
+        <div class="example-row">
+          <span class="example-label">试试这些</span>
+          ${COURSE_MAP_EXAMPLES.map(
+            (course) => `<button class="example-chip" type="button" data-example-course="${esc(course)}" ${busy ? 'disabled' : ''}>${esc(course)}</button>`,
+          ).join('')}
+        </div>
+        <div class="course-map-status ${busy ? '' : 'hidden'}" id="courseMapStatus" role="status">
+          <span class="course-map-spinner" aria-hidden="true"></span>
+          <div class="course-map-status-copy">
+            <strong id="courseMapStatusText">AI 正在梳理「${esc(ui.courseMapBusyCourse || '')}」的知识结构…</strong>
+            <small>模型需要一些时间，可以取消；离开页面后生成仍会继续并自动保存。</small>
+          </div>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="cancel-course-map">取消</button>
+        </div>
+        <p class="field-hint course-map-form-hint">${icon('info')} AI 生成的是通用课程框架，具体章节与要求请以你的教材和课程大纲为准。知识地图会保存在当前浏览器，并随备份导出。</p>
+      </form>
+    `;
+    const result = current
+      ? courseMapPanelHtml(current)
+      : `<section class="ai-panel course-map-panel course-map-placeholder">
+          <div class="ai-empty-state">
+            <span class="ai-empty-icon">${icon('layers')}</span>
+            <div>
+              <strong>还没有课程知识地图</strong>
+              <p>在上方输入课程名称，例如「高等数学」，AI 会列出这门课通常需要学习的核心知识模块。选一个知识点，就能直接生成练习题库。</p>
+            </div>
+          </div>
+        </section>`;
+    return `${head}${savedRow}${form}${result}`;
+  }
+
+  function attachCoursesPage() {
+    const form = $('#courseMapForm');
+    const input = $('#courseMapName');
+    if (!form || !input) return;
+    for (const chip of $$('[data-example-course]', form)) {
+      chip.addEventListener('click', () => {
+        if (ui.courseMapBusy) return;
+        input.value = chip.dataset.exampleCourse || '';
+        input.focus();
+      });
+    }
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (ui.courseMapBusy) {
+        toast('AI 正在生成知识地图，请稍候。', 'info');
+        return;
+      }
+      const course = input.value.trim();
+      if (!course) {
+        toast('请先输入课程名称，例如「高等数学」。', 'info');
+        input.focus();
+        return;
+      }
+      if (!ensureAnalysisAi('课程知识地图生成')) return;
+      generateCourseMap(course);
+    });
+  }
+
+  async function generateCourseMap(course) {
+    if (ui.courseMapBusy) return;
+    const courseName = truncate(String(course || '').trim(), 60);
+    if (!courseName) return;
+    const controller = new AbortController();
+    ui.courseMapAbort = controller;
+    setCourseMapBusy(true, courseName);
+    try {
+      const result = await AI.generateCourseOutline({
+        course: courseName,
+        config: analysisConfig(),
+        proxy: runtime.proxy,
+        signal: controller.signal,
+      });
+      const map = sanitizeCourseMap({ ...result, id: uid('map'), course: courseName, generatedAt: result.generatedAt });
+      if (!map) {
+        throw new AI.AIError('AI 返回的课程知识地图不完整，请重试。', {
+          code: 'AI_ANALYSIS_INVALID',
+          userMessage: 'AI 返回的课程知识地图不完整，请重试。',
+        });
+      }
+      map.course = courseName;
+      const key = courseMapKey(courseName);
+      const others = (state.courseMaps || []).filter((item) => courseMapKey(item.course) !== key);
+      state.courseMaps = [map, ...others].slice(0, COURSE_MAP_MAX);
+      ui.courseMapId = map.id;
+      ui.courseMapAbort = null;
+      persistState();
+      setCourseMapBusy(false);
+      if (ui.route.name === 'courses') renderRoute({ keepScroll: true });
+      toast(`已生成「${courseName}」课程知识地图`, 'success');
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        toast('已取消生成课程知识地图', 'info');
+      } else {
+        toast(`生成课程知识地图失败：${analysisErrorMessage(error)}`, 'error', 7000);
+      }
+    } finally {
+      if (ui.courseMapAbort === controller) ui.courseMapAbort = null;
+      setCourseMapBusy(false);
+    }
+  }
+
+  function openQuestionGenModal({
+    kicker = 'AI 出题',
+    title,
+    descHtml = '',
+    countOptions = [5, 10, 15, 20, 30, 50],
+    defaultCount = 10,
+    difficulty = 'medium',
+    typeOptions = TYPE_ORDER,
+    defaultTypes = typeOptions,
+    confirmLabel = '开始生成',
+    hint = '',
+    onSubmit,
+  }) {
+    const counts = countOptions.filter((n) => Number.isInteger(n) && n > 0);
+    const safeCount = counts.includes(defaultCount) ? defaultCount : counts[0] || 10;
+    const allowedTypes = TYPE_ORDER.filter((type) => typeOptions.includes(type));
+    const defaults = allowedTypes.filter((type) => defaultTypes.includes(type));
+    if (!allowedTypes.length) return;
+    const selection = {
+      count: safeCount,
+      difficulty: ['easy', 'medium', 'hard'].includes(difficulty) ? difficulty : 'medium',
+      types: new Set(defaults.length ? defaults : allowedTypes),
+    };
+    openModal(`
+      <div class="modal-backdrop" data-action="modal-backdrop">
+        <div class="modal gen-modal" role="dialog" aria-modal="true" aria-labelledby="genModalTitle" tabindex="-1">
+          <div class="modal-head">
+            <div>
+              <div class="modal-kicker">${icon('sparkles')} ${esc(kicker)}</div>
+              <h2 class="modal-title" id="genModalTitle">${esc(title)}</h2>
+              <div class="modal-desc">${descHtml}</div>
+            </div>
+            <button class="icon-btn" type="button" data-action="close-modal" aria-label="关闭">${icon('x')}</button>
+          </div>
+          <div class="modal-body">
+            <div class="qgen-section">
+              <div class="field-label">题目数量</div>
+              <div class="segmented qgen-segmented" data-qgen-group="count" role="group" aria-label="题目数量">
+                ${counts
+                  .map(
+                    (n) => `<button class="segment ${n === safeCount ? 'is-active' : ''}" type="button" data-qgen-value="${n}" aria-pressed="${n === safeCount}">${n} 题</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>
+            <div class="qgen-section">
+              <div class="field-label">难度</div>
+              <div class="segmented qgen-segmented" data-qgen-group="difficulty" role="group" aria-label="难度">
+                ${['easy', 'medium', 'hard']
+                  .map(
+                    (key) => `<button class="segment ${key === selection.difficulty ? 'is-active' : ''}" type="button" data-qgen-value="${key}" aria-pressed="${key === selection.difficulty}">${DIFFICULTY_META[key].label}</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>
+            <div class="qgen-section">
+              <div class="field-label">题型 <small>可多选，至少保留一种</small></div>
+              <div class="segmented qgen-segmented" data-qgen-group="types" role="group" aria-label="题型">
+                ${allowedTypes
+                  .map(
+                    (type) => `<button class="segment ${selection.types.has(type) ? 'is-active' : ''}" type="button" data-qgen-value="${type}" aria-pressed="${selection.types.has(type)}">${TYPE_META[type].label}</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>
+            <p class="field-hint qgen-hint">${icon('info')} ${hint || '新题会追加到题库中，不会覆盖已有题目、答题记录或错题记录。生成期间可以取消。'}</p>
+          </div>
+          <div class="modal-actions">
+            <button class="btn btn-ghost" type="button" data-action="close-modal">取消</button>
+            <button class="btn btn-primary" type="button" id="qgenConfirm">${icon('sparkles')}${esc(confirmLabel)}</button>
+          </div>
+        </div>
+      </div>
+    `);
+    const modal = $('#modalRoot .gen-modal');
+    if (!modal) return;
+    const syncGroup = (groupName) => {
+      for (const button of $$(`[data-qgen-group="${groupName}"] [data-qgen-value]`, modal)) {
+        const active =
+          groupName === 'types'
+            ? selection.types.has(button.dataset.qgenValue)
+            : button.dataset.qgenValue === String(selection[groupName]);
+        button.classList.toggle('is-active', active);
+        button.setAttribute('aria-pressed', String(active));
+      }
+    };
+    modal.addEventListener('click', (event) => {
+      const button = event.target.closest?.('.segment[data-qgen-value]');
+      if (!button || !modal.contains(button)) return;
+      const group = button.closest('[data-qgen-group]')?.dataset.qgenGroup;
+      const value = button.dataset.qgenValue || '';
+      if (group === 'types') {
+        if (selection.types.has(value)) {
+          if (selection.types.size <= 1) {
+            toast('至少保留一种题型。', 'info');
+            return;
+          }
+          selection.types.delete(value);
+        } else {
+          selection.types.add(value);
+        }
+        syncGroup('types');
+      } else if (group === 'count') {
+        const next = Number(value);
+        if (!counts.includes(next)) return;
+        selection.count = next;
+        syncGroup('count');
+      } else if (group === 'difficulty') {
+        if (!['easy', 'medium', 'hard'].includes(value)) return;
+        selection.difficulty = value;
+        syncGroup('difficulty');
+      }
+    });
+    $('#qgenConfirm')?.addEventListener('click', () => {
+      if (!selection.types.size) {
+        toast('至少保留一种题型。', 'info');
+        return;
+      }
+      const payload = {
+        count: selection.count,
+        difficulty: selection.difficulty,
+        types: TYPE_ORDER.filter((type) => selection.types.has(type)),
+      };
+      closeModal();
+      onSubmit?.(payload);
+    });
+  }
+
+  function openExpandBankModal(bankId) {
+    const bank = findBank(bankId);
+    if (!bank) return;
+    if (!ensureAnalysisAi('继续加题')) return;
+    const presentTypes = TYPE_ORDER.filter((type) => bank.questions.some((question) => question.type === type));
+    if (!presentTypes.length) return;
+    openQuestionGenModal({
+      kicker: '继续加题',
+      title: '给这个题库再加一些题',
+      descHtml: `<p>为「<strong>${esc(bank.title)}</strong>」补充新题。当前已有 <strong>${bank.questions.length}</strong> 道题，学科为「${esc(bank.subject || '未分类')}」。</p><p>题型默认保留当前题库的题型；AI 会参考已有题目，避免重复出题。</p>`,
+      defaultCount: 10,
+      difficulty: 'medium',
+      typeOptions: presentTypes,
+      defaultTypes: presentTypes,
+      confirmLabel: '继续加题',
+      hint: '新题会追加到当前题库，不会覆盖已有题目、答题记录或错题记录；生成期间可以取消。',
+      onSubmit: (options) => addQuestionsToBank(bankId, options),
+    });
+  }
+
+  async function addQuestionsToBank(bankId, { count, difficulty, types }) {
+    const bank = findBank(bankId);
+    if (!bank) return;
+    if (ui.generating) {
+      toast('正在生成题目，请稍候。', 'info');
+      return;
+    }
+    const safeCount = Math.max(1, Math.min(50, Number(count) || 10));
+    const safeTypes = TYPE_ORDER.filter((type) => Array.isArray(types) && types.includes(type));
+    if (!safeTypes.length) return;
+    const existingStems = bank.questions.map((question) => question.stem);
+    const seen = new Set(existingStems.map((stem) => normalizeForCompare(stem)));
+    const promptParts = [
+      `课程 / 学科：${bank.subject || bank.title}`,
+      `已有题库：${bank.title}`,
+      bank.description ? `题库简介：${bank.description}` : '',
+      `请围绕「${bank.subject || bank.title}」这个专题，为同一套题库继续补充新题，覆盖不同的知识点、情境或设问角度；不要重复已有题目。`,
+    ];
+    if (bank.knowledgeAnalysis?.knowledgePoints?.length) {
+      promptParts.push(`课程知识结构参考：${bank.knowledgeAnalysis.knowledgePoints.map((point) => point.name).join('、')}`);
+    }
+    const controller = new AbortController();
+    ui.generating = true;
+    ui.genAbort = controller;
+    clearToasts();
+    showGenerationOverlay();
+    try {
+      const result = await AI.generateQuestionsWithAI({
+        prompt: promptParts.filter(Boolean).join('\n'),
+        title: bank.title,
+        count: safeCount,
+        types: safeTypes,
+        difficulty,
+        existingQuestions: existingStems,
+        config: analysisConfig(),
+        proxy: runtime.proxy,
+        signal: controller.signal,
+        onProgress: (progress) => updateGenerationProgress(progress.completed, progress.total),
+      });
+      removeGenerationOverlay();
+      const current = findBank(bankId);
+      if (!current) return;
+      const fresh = [];
+      for (const question of result.questions) {
+        const key = normalizeForCompare(question.stem);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const safe = sanitizeQuestion({ ...question, id: uid('q') });
+        if (safe) fresh.push(safe);
+      }
+      if (!fresh.length) {
+        toast('AI 这次没有返回新的题目，请再试一次。', 'info', 5000);
+        return;
+      }
+      current.questions.push(...fresh);
+      current.updatedAt = new Date().toISOString();
+      if (current.description) {
+        current.description = current.description.replace(/共\s*\d+\s*道题/g, `共 ${current.questions.length} 道题`);
+      }
+      persistState();
+      updateChrome();
+      if (ui.route.name === 'bank' && ui.route.bankId === bankId) renderRoute({ keepScroll: true });
+      const missing = safeCount - fresh.length;
+      if (missing > 0) {
+        toast(`已补充 ${fresh.length} 道新题，比要求的少 ${missing} 道`, 'info', 6000);
+      } else {
+        toast(`已为「${truncate(current.title, 18)}」补充 ${fresh.length} 道新题`, 'success');
+      }
+    } catch (error) {
+      removeGenerationOverlay();
+      if (error?.name === 'AbortError') {
+        toast('已取消加题', 'info');
+      } else {
+        toast(`加题失败：${analysisErrorMessage(error)}`, 'error', 7000);
+      }
+    } finally {
+      ui.generating = false;
+      if (ui.genAbort === controller) ui.genAbort = null;
+      removeGenerationOverlay();
+    }
+  }
+
+  function openPointQuizModal(mapId, pointIndex) {
+    const map = getCourseMap(mapId);
+    if (!map) return;
+    const point = (map.knowledgePoints || [])[Number(pointIndex)];
+    if (!point) return;
+    if (!ensureAnalysisAi('按知识点出题')) return;
+    openQuestionGenModal({
+      kicker: '知识点出题',
+      title: '用这个知识点生成题库',
+      descHtml: `<p>课程「<strong>${esc(map.course)}</strong>」· 知识点「<strong>${esc(point.name)}</strong>」</p>${point.summary ? `<p>${esc(point.summary)}</p>` : ''}<p>AI 会围绕这个知识点出题，生成后可以直接开始练习。</p>`,
+      defaultCount: 10,
+      difficulty: point.difficulty || 'medium',
+      confirmLabel: '生成题库',
+      onSubmit: (options) => generateBankFromPoint(mapId, Number(pointIndex), options),
+    });
+  }
+
+  async function generateBankFromPoint(mapId, pointIndex, { count, difficulty, types }) {
+    const map = getCourseMap(mapId);
+    const point = map?.knowledgePoints?.[Number(pointIndex)];
+    if (!map || !point) return;
+    if (ui.generating) {
+      toast('正在生成题目，请稍候。', 'info');
+      return;
+    }
+    const safeCount = Math.max(1, Math.min(50, Number(count) || 10));
+    const safeTypes = TYPE_ORDER.filter((type) => Array.isArray(types) && types.includes(type));
+    if (!safeTypes.length) return;
+    const prompt = [
+      `课程：${map.course}`,
+      `知识点：${point.name}`,
+      point.summary ? `知识点说明：${point.summary}` : '',
+      point.tip ? `学习建议：${point.tip}` : '',
+      map.overview ? `课程概述：${map.overview}` : '',
+      '请只围绕上述知识点出题，覆盖定义、性质、基本方法、典型应用与常见易错点；不要超出该知识点的范围，也不要重复考查同一内容。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const controller = new AbortController();
+    ui.generating = true;
+    ui.genAbort = controller;
+    clearToasts();
+    showGenerationOverlay();
+    try {
+      const result = await AI.generateQuestionsWithAI({
+        prompt,
+        title: `${map.course} · ${point.name}`,
+        count: safeCount,
+        types: safeTypes,
+        difficulty,
+        config: analysisConfig(),
+        proxy: runtime.proxy,
+        signal: controller.signal,
+        onProgress: (progress) => updateGenerationProgress(progress.completed, progress.total),
+      });
+      removeGenerationOverlay();
+      const difficultyText = DIFFICULTY_META[difficulty]?.label || DIFFICULTY_META.medium.label;
+      const baseSummary = (point.summary || `围绕「${point.name}」生成。`).replace(/[。.!！?？\s]+$/, '');
+      const bank = addGeneratedBank({
+        title: truncate(`${map.course} · ${point.name}`, 60),
+        subject: map.course,
+        description: truncate(`${baseSummary}。共 ${result.questions.length} 道题，难度：${difficultyText}。`, 250),
+        questions: result.questions,
+        kind: 'ai',
+        knowledgeAnalysis: map,
+      });
+      navigate(`bank/${encodeURIComponent(bank.id)}`);
+      if (result.warning) {
+        toast(`已生成 ${bank.questions.length} 道题（少于要求的 ${safeCount} 道）`, 'info', 6000);
+      } else {
+        toast(`已为「${truncate(point.name, 16)}」生成 ${bank.questions.length} 道题`, 'success');
+      }
+    } catch (error) {
+      removeGenerationOverlay();
+      if (error?.name === 'AbortError') {
+        toast('已取消生成题库', 'info');
+      } else {
+        toast(`生成题库失败：${analysisErrorMessage(error)}`, 'error', 7000);
+      }
+    } finally {
+      ui.generating = false;
+      if (ui.genAbort === controller) ui.genAbort = null;
+      removeGenerationOverlay();
     }
   }
 
@@ -3297,6 +3894,7 @@
       exportedAt: now.toISOString(),
       banks: state.banks,
       attempts: state.attempts,
+      courseMaps: state.courseMaps || [],
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -3318,14 +3916,15 @@
       toast(`无法导入：${error.message}`, 'error', 6000);
       return;
     }
-    if (!clean.banks.length && !clean.attempts.length) {
-      toast('这个备份里没有题库或答题记录。', 'info');
+    if (!clean.banks.length && !clean.attempts.length && !clean.courseMaps.length) {
+      toast('这个备份里没有题库、答题记录或课程知识地图。', 'info');
       return;
     }
+    const mapCount = clean.courseMaps.length;
     openConfirm({
       title: '导入备份',
       descHtml: `
-        <p>将用备份中的 <strong>${clean.banks.length}</strong> 个题库、<strong>${clean.attempts.length}</strong> 次答题记录替换当前内容。</p>
+        <p>将用备份中的 <strong>${clean.banks.length}</strong> 个题库、<strong>${clean.attempts.length}</strong> 次答题记录${mapCount ? `、<strong>${mapCount}</strong> 份课程知识地图` : ''}替换当前内容。</p>
         <p>AI 接口设置不会被修改，但当前题库和成绩会被覆盖。此操作无法撤销。</p>
       `,
       confirmLabel: '覆盖并导入',
@@ -3333,10 +3932,15 @@
       iconName: 'upload',
       onConfirm: () => {
         state = clean;
+        ui.courseMapId = clean.courseMaps[0]?.id || '';
         persistState();
         updateChrome();
         navigate('home');
-        toast(`已导入 ${clean.banks.length} 个题库、${clean.attempts.length} 次练习记录`, 'success', 4500);
+        toast(
+          `已导入 ${clean.banks.length} 个题库、${clean.attempts.length} 次练习记录${mapCount ? `、${mapCount} 份课程知识地图` : ''}`,
+          'success',
+          4500,
+        );
       },
     });
   }
@@ -4783,7 +5387,7 @@
       }
       return { name: 'bank', bankId };
     }
-    if (['home', 'banks', 'new', 'wrong', 'stats', 'settings'].includes(name)) return { name };
+    if (['home', 'banks', 'courses', 'new', 'wrong', 'stats', 'settings'].includes(name)) return { name };
     return { name: 'home' };
   }
 
@@ -4819,6 +5423,9 @@
     } else if (route.name === 'banks') {
       html = renderBanksPage();
       attach = attachBanksPage;
+    } else if (route.name === 'courses') {
+      html = renderCoursesPage();
+      attach = attachCoursesPage;
     } else if (route.name === 'new') {
       html = renderNewPage();
       attach = attachNewPage;
@@ -4961,6 +5568,49 @@
         break;
       case 'analyze-knowledge':
         analyzeBankKnowledge(actionTarget.dataset.bank || '');
+        break;
+      case 'expand-bank':
+        openExpandBankModal(actionTarget.dataset.bank || '');
+        break;
+      case 'generate-from-point':
+        openPointQuizModal(actionTarget.dataset.map || '', actionTarget.dataset.pointIndex || '');
+        break;
+      case 'select-course-map': {
+        const mapId = actionTarget.dataset.map || '';
+        const selectedMap = getCourseMap(mapId);
+        if (!selectedMap) break;
+        if (ui.courseMapBusy) {
+          toast('AI 正在生成新的知识地图，请稍候再切换。', 'info');
+          break;
+        }
+        ui.courseMapId = mapId;
+        state.courseMaps = [selectedMap, ...(state.courseMaps || []).filter((item) => item.id !== mapId)];
+        persistState();
+        renderRoute({ keepScroll: true });
+        break;
+      }
+      case 'delete-course-map': {
+        const mapId = actionTarget.dataset.map || '';
+        const map = getCourseMap(mapId);
+        if (!map) break;
+        openConfirm({
+          title: '删除这份课程知识地图？',
+          descHtml: `<p>将删除「<strong>${esc(map.course)}</strong>」的知识地图和它的 ${map.knowledgePoints.length} 个知识点。</p><p>已经用这些知识点创建的题库会保留，不受影响。</p>`,
+          confirmLabel: '删除地图',
+          tone: 'danger',
+          iconName: 'trash',
+          onConfirm: () => {
+            state.courseMaps = (state.courseMaps || []).filter((item) => item.id !== mapId);
+            if (ui.courseMapId === mapId) ui.courseMapId = state.courseMaps[0]?.id || '';
+            persistState();
+            renderRoute({ keepScroll: true });
+            toast('已删除课程知识地图', 'success');
+          },
+        });
+        break;
+      }
+      case 'cancel-course-map':
+        if (ui.courseMapAbort) ui.courseMapAbort.abort();
         break;
       case 'rename-bank':
         openRenameBank(actionTarget.dataset.bank);

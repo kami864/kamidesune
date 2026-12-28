@@ -318,6 +318,60 @@
     return { ...result, generatedAt: new Date().toISOString() };
   }
 
+  async function generateCourseOutline({ course = '', config, proxy, signal } = {}) {
+    const courseName = analysisText(course, 60);
+    if (!courseName) {
+      throw new AIError('请先输入课程名称。', {
+        code: 'AI_NO_COURSE',
+        userMessage: '请先输入课程名称，例如「高等数学」。',
+      });
+    }
+    const system = [
+      '你是一位经验丰富的课程规划老师，熟悉中学与大学各学科的通行的课程体系。',
+      '你的任务是根据用户输入的课程名称，梳理这门课程通常需要学习的核心知识模块（章节级知识点），帮助学生建立学习路线，并据此进一步生成练习题。',
+      '只输出一个严格合法的 JSON 对象，不输出 Markdown 代码块、注释或任何额外说明。',
+      '请使用准确、通行的课程体系；如果课程名称比较宽泛或存在多个版本，就按最常见的理解给出通用框架，并在 overview 中说明以教材和课程大纲为准。',
+    ].join('\n');
+    const user = [
+      '请根据下面的课程名称，整理一份课程知识地图。',
+      '',
+      `【课程名称】${courseName}`,
+      '',
+      '【任务要求】',
+      '1. 归纳 8 到 10 个最核心的知识模块（章节级知识点），按通常的学习顺序排列；如果课程内容确实较少，可以少于 8 个。',
+      '2. 每个知识点都要有 name（简洁的模块名称）、importance（high / medium / low）、difficulty（easy / medium / hard）、summary（核心内容与典型问题，1 到 2 句话）和 tip（学习建议或易错点）。',
+      '3. overview 用 2 到 3 句话概述这门课程学什么、难点在哪里。',
+      '4. learningPath 给出 4 到 6 步由浅入深的学习路径。',
+      '5. examFocus 给出 3 到 6 条常见考点或易错点，每条一句话。',
+      '6. 知识点名称要适合直接作为出题主题，避免过于宽泛（例如不要只写“基础知识”）。',
+      '7. 内容要准确、通用，不绑定某一本教材的页码或某位老师的讲法。',
+      '8. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
+      '',
+      '【JSON 结构】',
+      '{',
+      '  "course": "课程名称",',
+      '  "overview": "课程概述",',
+      '  "knowledgePoints": [',
+      '    {"name": "知识模块名称", "importance": "high", "difficulty": "medium", "summary": "核心内容与典型问题", "tip": "学习建议或易错点"}',
+      '  ],',
+      '  "learningPath": ["第一步", "第二步", "第三步"],',
+      '  "examFocus": ["常见考点或易错点"]',
+      '}',
+    ].join('\n');
+    const result = await requestAnalysisJson({
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      config,
+      proxy,
+      signal,
+      normalize: (parsed) => normalizeKnowledgeAnalysis(parsed, courseName),
+      maxTokens: 3600,
+    });
+    return { ...result, course: courseName, generatedAt: new Date().toISOString() };
+  }
+
   async function analyzeWeakKnowledge({
     bankTitle = '',
     subject = '',
@@ -420,6 +474,7 @@
     material = '',
     fileName = '',
     courseHint = '',
+    existingQuestions = [],
   }) {
     const normalizedCount = normalizeQuestionCount(count);
     const allowedTypes = TYPE_ORDER.filter((type) => types.includes(type));
@@ -521,8 +576,29 @@
           '8. 只输出一个 JSON 对象，不要输出 Markdown 代码块、注释或额外解释。',
         ];
 
+    const existingLines = [];
+    const existingSeen = new Set();
+    for (const item of Array.isArray(existingQuestions) ? existingQuestions : []) {
+      const rawStem = typeof item === 'string' ? item : cleanStem(item);
+      const stem = String(rawStem || '').replace(/^\uFEFF/, '').trim().slice(0, 1200);
+      if (!stem) continue;
+      const key = normalizeForMatch(stem);
+      if (existingSeen.has(key)) continue;
+      existingSeen.add(key);
+      existingLines.push(`${existingLines.length + 1}. ${truncateText(stem, 160)}`);
+      if (existingLines.length >= 50) break;
+    }
+
     const user = [
       ...inputBlock,
+      ...(existingLines.length
+        ? [
+            '',
+            '【已有题目（本次是追加出题，禁止重复）】',
+            '下面是题库中已经存在的题目。新题不得与它们题干相同，也不得只是换一种说法重复考查同一个知识点；请从新的角度、情境或知识点切入。',
+            ...existingLines,
+          ]
+        : []),
       '',
       '【题库名称】',
       title ? String(title).trim() : '请根据内容拟一个简洁的标题（不超过 16 个字）',
@@ -1030,6 +1106,7 @@
     material = '',
     fileName = '',
     courseHint = '',
+    existingQuestions = [],
     title,
     count,
     types,
@@ -1072,6 +1149,7 @@
           material,
           fileName,
           courseHint,
+          existingQuestions,
           title,
           count: batchCount,
           types: allowedTypes,
@@ -1133,6 +1211,7 @@
       material,
       fileName,
       courseHint,
+      existingQuestions,
     });
 
     let lastError;
@@ -1259,6 +1338,7 @@
     buildQuestionMessages,
     chatCompletion,
     extractContent,
+    generateCourseOutline,
     generateQuestionsWithAI,
     humanizeAiError,
     normalizeKnowledgeAnalysis,

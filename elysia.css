@@ -1544,3 +1544,327 @@ body {
     animation: none;
   }
 }
+
+/* ============================ 课程知识地图 ============================ */
+.course-map-saved {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  margin: 0 0 16px;
+}
+
+.course-map-saved .example-label {
+  padding-top: 9px;
+  flex: none;
+}
+
+.course-map-chips {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.course-map-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: transform 0.25s var(--ease), border-color 0.25s, background 0.25s, color 0.25s;
+}
+
+.course-map-chip .icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+
+.course-map-chip small {
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.course-map-chip:hover {
+  transform: translateY(-1px);
+  border-color: var(--line-strong);
+  background: #fff;
+}
+
+.course-map-chip.is-active {
+  border-color: #f3aecb;
+  background: linear-gradient(135deg, #fff1f8, #f6efff);
+  color: var(--accent-deep);
+  box-shadow: 0 8px 20px rgba(214, 84, 131, 0.1);
+}
+
+.course-map-form {
+  margin-bottom: 4px;
+}
+
+.course-map-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.course-map-input-row .field-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.course-map-submit {
+  flex: none;
+  min-height: 48px;
+  padding: 0 20px;
+  white-space: nowrap;
+}
+
+.course-map-form-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 14px 0 0;
+}
+
+.course-map-form-hint .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 3px;
+}
+
+.course-map-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid #f0cfe0;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #fff7fb, #f8f4ff);
+}
+
+.course-map-status-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.course-map-status-copy strong {
+  display: block;
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.6;
+}
+
+.course-map-status-copy small {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.65;
+}
+
+.course-map-status .btn {
+  flex: none;
+}
+
+.course-map-spinner {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #ffd7e9;
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
+}
+
+.course-map-placeholder {
+  margin-top: 22px;
+  padding: 24px 28px;
+}
+
+.course-map-panel {
+  margin-top: 22px;
+}
+
+.course-point-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.course-point-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 14px 15px 13px;
+  border: 1px solid var(--line-soft, #fbe9f1);
+  border-left: 3px solid #ffc3dd;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.88);
+}
+
+.course-point-card.is-high {
+  border-left-color: #f589b5;
+  background: linear-gradient(135deg, #fff9fc, #fff5fb);
+}
+
+.course-point-card.is-low {
+  border-left-color: #c8b6ef;
+  background: linear-gradient(135deg, #fdfbff, #f9f6ff);
+}
+
+.course-point-card > p {
+  margin: 8px 0 0;
+  color: var(--ink-soft);
+  font-size: 11.5px;
+  line-height: 1.8;
+}
+
+.course-point-card .knowledge-tip {
+  margin-top: 8px;
+}
+
+.course-point-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: auto;
+  padding-top: 11px;
+}
+
+.course-point-btn {
+  flex: none;
+}
+
+/* ============================ 出题设置弹窗 ============================ */
+.gen-modal .modal-kicker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gen-modal .modal-kicker .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.gen-modal .modal-desc p {
+  margin: 0 0 6px;
+}
+
+.gen-modal .modal-desc p:last-child {
+  margin-bottom: 0;
+}
+
+.qgen-section {
+  margin-top: 15px;
+}
+
+.qgen-section:first-child {
+  margin-top: 0;
+}
+
+.qgen-section .field-label {
+  justify-content: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+}
+
+.qgen-segmented {
+  gap: 7px;
+}
+
+.qgen-segmented .segment {
+  min-width: 50px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 10px;
+  font-size: 11px;
+}
+
+.qgen-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 16px 0 0;
+  font-size: 10.5px;
+  line-height: 1.7;
+}
+
+.qgen-hint .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 3px;
+}
+
+@media (max-width: 720px) {
+  .course-map-input-row {
+    flex-direction: column;
+  }
+
+  .course-map-submit {
+    width: 100%;
+  }
+
+  .course-map-saved {
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .course-map-saved .example-label {
+    padding-top: 0;
+  }
+
+  .course-point-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .course-map-placeholder {
+    padding: 18px 17px;
+  }
+
+  .course-map-status {
+    flex-wrap: wrap;
+  }
+
+  .course-map-status .btn {
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .qgen-segmented .segment {
+    min-width: 44px;
+    padding: 0 10px;
+    font-size: 10.5px;
+  }
+
+  .course-map-panel .ai-panel-actions .btn {
+    font-size: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .course-map-spinner {
+    animation: none;
+  }
+}

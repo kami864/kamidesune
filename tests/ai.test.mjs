@@ -316,6 +316,120 @@ try {
 }
 check(noPracticeCode === 'AI_NO_PRACTICE', '没有练习记录时拒绝生成薄弱点分析');
 
+console.log('6. 课程知识地图与追加出题');
+let outlinePrompt = '';
+fetchHandler = async (url, options) => {
+  const payload = JSON.parse(options.body);
+  outlinePrompt = payload.messages.map((message) => message.content).join('\n');
+  return {
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                course: '高等数学（同济版）',
+                overview: '研究函数、极限、微分与积分。',
+                knowledgePoints: [
+                  { name: '函数与极限', importance: 'high', difficulty: 'medium', summary: '极限的定义与计算。', tip: '先练等价无穷小。' },
+                  { name: '导数与微分', importance: '高', difficulty: '中', summary: '导数刻画变化率。', tip: '记牢基本公式。' },
+                  { name: '不定积分', importance: 'medium', difficulty: 'hard', summary: '求原函数。', tip: '多做换元与分部。' },
+                  { name: '常微分方程', importance: 'low', difficulty: '偏难', summary: '求解微分方程。', tip: '先判断类型。' },
+                ],
+                learningPath: ['函数与极限', '导数与微分', '积分', '微分方程'],
+                examFocus: ['极限计算', '中值定理', '积分技巧'],
+              }),
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      }),
+  };
+};
+const outline = await AI.generateCourseOutline({ course: '高等数学', config: analysisConfig, proxy: false });
+check(outline.course === '高等数学', '课程知识地图保留用户输入的课程名');
+check(outline.knowledgePoints.length === 4 && outline.knowledgePoints[0].name === '函数与极限', '课程知识地图知识点归一化成功');
+check(outline.knowledgePoints[1].importance === 'high' && outline.knowledgePoints[1].difficulty === 'medium', '课程知识地图重要程度与难度映射正确');
+check(outline.learningPath.length === 4 && outline.examFocus.length === 3, '课程知识地图保留学习路径与常见考点');
+check(Boolean(outline.generatedAt), '课程知识地图带有生成时间');
+check(outlinePrompt.includes('【课程名称】高等数学') && outlinePrompt.includes('8 到 10 个最核心的知识模块'), '课程知识地图提示词包含课程名称与知识模块要求');
+let noCourseCode = '';
+try {
+  await AI.generateCourseOutline({ course: '   ', config: analysisConfig, proxy: false });
+} catch (error) {
+  noCourseCode = error.code;
+}
+check(noCourseCode === 'AI_NO_COURSE', '没有输入课程名称时拒绝生成知识地图');
+
+const appendMessages = AI.buildQuestionMessages({
+  prompt: '高等数学 · 极限',
+  title: '高等数学 · 极限',
+  count: 5,
+  types: ['single'],
+  difficulty: 'medium',
+  existingQuestions: ['求极限 lim(x→0) sin x / x。', '求极限 lim(x→0) sin x / x。', '连续与可导的关系是什么？'],
+});
+const appendUserText = appendMessages[1].content;
+check(appendUserText.includes('【已有题目（本次是追加出题，禁止重复）】'), '追加出题提示词包含已有题目区块');
+check(appendUserText.includes('连续与可导的关系是什么？'), '追加出题提示词列出已有题目');
+check(appendUserText.split('求极限 lim(x→0) sin x / x。').length - 1 === 1, '追加出题提示词对已有题目去重');
+const normalUserText = AI.buildQuestionMessages({
+  prompt: '高等数学 · 极限',
+  title: '高等数学 · 极限',
+  count: 5,
+  types: ['single'],
+  difficulty: 'medium',
+})[1].content;
+check(!normalUserText.includes('【已有题目（本次是追加出题，禁止重复）】'), '普通出题提示词不包含已有题目区块');
+
+let appendCalls = 0;
+let appendPromptHasExisting = true;
+fetchHandler = async (url, options) => {
+  const payload = JSON.parse(options.body);
+  appendCalls += 1;
+  const text = payload.messages.map((message) => message.content).join('\n');
+  if (!text.includes('已有旧题：极限的定义')) appendPromptHasExisting = false;
+  const countMatch = text.match(/共 (\d+) 题：/);
+  const batchCount = Math.min(20, Number(countMatch?.[1]) || 1);
+  const questions = Array.from({ length: batchCount }, (_, index) => ({
+    type: 'single',
+    stem: `追加测试题 ${appendCalls}-${index + 1}：关于极限性质的说法。`,
+    options: ['说法甲', '说法乙', '说法丙', '说法丁'],
+    answer: 0,
+    explanation: '测试解析。',
+  }));
+  return {
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ title: '高等数学追加', subject: '高等数学', questions }),
+            },
+            finish_reason: 'stop',
+          },
+        ],
+      }),
+  };
+};
+const appended = await AI.generateQuestionsWithAI({
+  prompt: '高等数学 · 极限',
+  title: '高等数学追加',
+  count: 21,
+  types: ['single'],
+  difficulty: 'medium',
+  existingQuestions: ['已有旧题：极限的定义'],
+  config: analysisConfig,
+  proxy: false,
+});
+check(appendCalls === 2 && appendPromptHasExisting, '分批追加出题时每一批都携带已有题目');
+check(appended.questions.length === 21, '分批追加出题的题目合并完整');
+check(appended.description.includes('共 21 道题'), '追加出题使用最终题目总数');
+
 console.log('');
 if (failures) {
   console.error(`共 ${failures} 项失败。`);
