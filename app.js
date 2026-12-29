@@ -11,7 +11,7 @@
   const QuestionParser = globalThis.TilianQuestionParser;
   const Vision = globalThis.TilianVision;
 
-  const APP_VERSION = '1.9.1';
+  const APP_VERSION = '1.9.2';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
@@ -130,6 +130,17 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.9.2',
+      date: '2026-12-29',
+      title: '在线公式组件加载修复',
+      summary: '修复在线静态版首次转换时公式转换组件偶发加载失败的问题，加载公式组件时会自动重试。',
+      items: [
+        '在线版会先下载公式转换组件，再在页面内执行；组件下载最多自动重试 3 次，每次最长等待 25 秒，网络波动时不再直接放弃转换。',
+        '下载成功后通过浏览器本地 Blob 执行，避免模块 MIME、跨域策略或脚本加载顺序导致的导入失败；本地完整版仍优先使用本机公式转换服务。',
+        '转换失败时会显示具体原因，并继续停止这份文件的原题导入，不会把缺少公式的试卷保存成残缺题库。',
+      ],
+    },
     {
       version: '1.9.1',
       date: '2026-12-29',
@@ -4773,18 +4784,53 @@
   async function loadEmfConverter() {
     if (globalThis.TilianEmfConverter) return globalThis.TilianEmfConverter;
     if (!emfConverterPromise) {
-      emfConverterPromise = import(new URL('vendor/emf-converter/lite.mjs', document.baseURI).href)
-        .then((module) => {
+      emfConverterPromise = (async () => {
+        const moduleUrl = new URL(`vendor/emf-converter/lite.mjs?v=${encodeURIComponent(APP_VERSION)}`, document.baseURI).href;
+        setFileExtractStatus('正在加载公式转换组件…', '首次转换需要载入浏览器公式组件，请稍候…');
+        let source = '';
+        let lastError = null;
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 25000);
+          try {
+            const response = await fetch(moduleUrl, { cache: 'force-cache', signal: controller.signal });
+            if (!response.ok) throw new Error(`公式转换组件返回 HTTP ${response.status}`);
+            source = await response.text();
+            if (source.length < 2000) throw new Error('公式转换组件内容不完整');
+            break;
+          } catch (error) {
+            lastError = error;
+          } finally {
+            clearTimeout(timer);
+          }
+          if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 800));
+        }
+        if (!source) throw new Error(`公式转换组件下载失败：${lastError?.message || lastError || '未知错误'}`);
+        let module = null;
+        const blobUrl = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+        try {
+          module = await import(blobUrl);
+        } catch (error) {
+          try {
+            module = await import(moduleUrl);
+          } catch {
+            throw new Error(`公式转换组件无法执行：${error?.message || error}`);
+          }
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 2000);
+        }
+        if (module) {
           if (typeof module.convertMetafileToDataUrl !== 'function' || typeof module.getMetafileInfo !== 'function') {
             throw new Error('模块没有导出所需的转换函数');
           }
           globalThis.TilianEmfConverter = module;
           return module;
-        })
-        .catch((error) => {
-          emfConverterPromise = null;
-          throw new Error(`浏览器公式转换组件加载失败：${error?.message || error}`);
-        });
+        }
+        throw new Error('浏览器公式转换组件没有加载成功');
+      })().catch((error) => {
+        emfConverterPromise = null;
+        throw new Error(`浏览器公式转换组件加载失败：${error?.message || error}`);
+      });
     }
     return emfConverterPromise;
   }
