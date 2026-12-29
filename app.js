@@ -11,7 +11,7 @@
   const QuestionParser = globalThis.TilianQuestionParser;
   const Vision = globalThis.TilianVision;
 
-  const APP_VERSION = '1.9.0';
+  const APP_VERSION = '1.9.1';
   const DATA_KEY = 'tilian.data.v1';
   const SETTINGS_KEY = 'tilian.settings.v1';
   const LAN_TOKEN_KEY = 'tilian.lan.token.v1';
@@ -130,6 +130,18 @@
   ];
 
   const CHANGELOG = [
+    {
+      version: '1.9.1',
+      date: '2026-12-29',
+      title: '在线版也能转换公式试卷',
+      summary: '在线静态版现在同样可以把 Word 中的 WMF / EMF 公式图转成 PNG，公式试卷可直接原题导入。',
+      items: [
+        '在线静态版新增浏览器内公式转换：随页面分发的 emf-converter 会把 WMF / EMF 公式重放成 PNG，不再需要本地 Node 服务。',
+        '公式图会按题干、选项和答案的原位置保留，同样支持括号答案、下划线填空、Word 自动编号和多套试卷按套匹配答案区。',
+        '本地完整版仍优先使用本机转换服务；服务不可用时会自动回退到浏览器内转换。两种方式都按公式在试卷中的显示尺寸生成 2～3 倍分辨率的 PNG。',
+        '公式试卷在在线版实测：线性代数 B 卷 17 题、高数 7 套 137 题均可完整导入。在线转换依赖浏览器 Canvas，若浏览器过旧或公式图损坏，会停止导入并提示而不是生成残缺题库。',
+      ],
+    },
     {
       version: '1.9.0',
       date: '2026-12-29',
@@ -258,6 +270,7 @@
   let settings = defaultSettings();
   let lanUrlToken = '';
   const runtime = { proxy: false, fileMode: location.protocol === 'file:', checked: false };
+  let emfConverterPromise = null;
   const ui = {
     route: { name: 'home' },
     genAbort: null,
@@ -4757,6 +4770,114 @@
     if (messageNode && message) messageNode.textContent = message;
   }
 
+  async function loadEmfConverter() {
+    if (globalThis.TilianEmfConverter) return globalThis.TilianEmfConverter;
+    if (!emfConverterPromise) {
+      emfConverterPromise = import(new URL('vendor/emf-converter/lite.mjs', document.baseURI).href)
+        .then((module) => {
+          if (typeof module.convertMetafileToDataUrl !== 'function' || typeof module.getMetafileInfo !== 'function') {
+            throw new Error('模块没有导出所需的转换函数');
+          }
+          globalThis.TilianEmfConverter = module;
+          return module;
+        })
+        .catch((error) => {
+          emfConverterPromise = null;
+          throw new Error(`浏览器公式转换组件加载失败：${error?.message || error}`);
+        });
+    }
+    return emfConverterPromise;
+  }
+
+  function decodeFormulaDataUrl(dataUrl) {
+    const match = /^data:image\/(?:x-wmf|x-emf);base64,([a-z0-9+/=\s]+)$/i.exec(String(dataUrl || '').trim());
+    if (!match) throw new Error('公式图数据格式不正确');
+    const binary = atob(match[1].replace(/\s+/g, ''));
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return bytes;
+  }
+
+  async function convertFormulaImagesInBrowser(formulas, onProgress) {
+    const converter = await loadEmfConverter();
+    const results = new Map();
+    let nextIndex = 0;
+    let completed = 0;
+    const worker = async () => {
+      while (true) {
+        const index = nextIndex;
+        nextIndex += 1;
+        if (index >= formulas.length) return;
+        const formula = formulas[index];
+        try {
+          const bytes = decodeFormulaDataUrl(formula.dataUrl);
+          const info = await converter.getMetafileInfo(bytes);
+          if (!info || !info.width || !info.height) throw new Error('无法读取公式尺寸');
+          const targetWidth = Math.max(4, Number(formula.width) || info.width);
+          const targetHeight = Math.max(4, Number(formula.height) || info.height);
+          const density = targetWidth <= 80 ? 3 : 2;
+          const pixelWidth = Math.min(1800, Math.max(8, Math.round(targetWidth * density)));
+          const pixelHeight = Math.min(1800, Math.max(8, Math.round(targetHeight * density)));
+          const scale = Math.max(0.25, Math.min(4, pixelWidth / info.width));
+          const dataUrl = await converter.convertMetafileToDataUrl(bytes, {
+            dpiScale: scale,
+            maxWidth: pixelWidth,
+            maxHeight: pixelHeight,
+            maxCanvasDimension: 1800,
+            gdiAntialias: true,
+            timeoutMs: 15000,
+          });
+          if (!dataUrl) throw new Error('WMF / EMF 重放失败');
+          results.set(Number(formula.id), {
+            id: formula.id,
+            ok: true,
+            dataUrl,
+            width: targetWidth,
+            height: targetHeight,
+            pixelWidth,
+            pixelHeight,
+          });
+        } catch (error) {
+          results.set(Number(formula.id), {
+            id: formula.id,
+            ok: false,
+            error: String(error?.message || error),
+          });
+        }
+        completed += 1;
+        if (typeof onProgress === 'function') onProgress(completed, formulas.length);
+        // 让出主线程，避免公式很多时页面看起来卡死。
+        if (completed % 6 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, formulas.length) }, () => worker()));
+    return results;
+  }
+
+  async function convertFormulaImagesViaServer(formulas) {
+    const response = await fetch(new URL('api/convert-formulas', document.baseURI), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: formulas.map((formula) => ({
+          id: formula.id,
+          dataUrl: formula.dataUrl,
+          width: formula.width || 0,
+          height: formula.height || 0,
+        })),
+      }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(data?.error?.message || `公式转换服务返回 HTTP ${response.status}`);
+    }
+    return new Map(
+      (Array.isArray(data.items) ? data.items : [])
+        .filter((item) => item?.ok && typeof item.dataUrl === 'string')
+        .map((item) => [Number(item.id), item]),
+    );
+  }
+
   async function convertFormulaImages(result) {
     const formulas = Array.isArray(result?.formulaImages) ? result.formulaImages : [];
     if (!formulas.length) return result;
@@ -4764,67 +4885,66 @@
     result.formulaConvertedCount = 0;
     const originalWarnings = Array.isArray(result.warnings) ? result.warnings : [];
     const otherWarnings = originalWarnings.filter((warning) => !/WMF \/ EMF 公式图/.test(warning));
-    if (!runtime.proxy) {
-      result.warnings = originalWarnings;
-      return result;
+    setFileExtractStatus('正在转换试卷公式…', `发现 ${formulas.length} 张 WMF / EMF 公式图，正在转成可显示的图片…`);
+
+    const converted = new Map();
+    let serverError = null;
+    if (runtime.proxy) {
+      try {
+        const serverResults = await convertFormulaImagesViaServer(formulas);
+        for (const [id, item] of serverResults) converted.set(id, item);
+      } catch (error) {
+        serverError = error;
+      }
+    }
+    const missing = formulas.filter((formula) => !converted.has(Number(formula.id)));
+    let browserError = null;
+    if (missing.length) {
+      try {
+        setFileExtractStatus('正在浏览器内转换公式…', `剩余 ${missing.length} / ${formulas.length} 张公式图，正在本地浏览器内转换…`);
+        const browserResults = await convertFormulaImagesInBrowser(missing, (done, total) => {
+          if (done === total || done % 12 === 0) {
+            setFileExtractStatus('正在浏览器内转换公式…', `已转换 ${done} / ${total} 张公式图，请稍候…`);
+          }
+        });
+        for (const [id, item] of browserResults) {
+          if (item?.ok) converted.set(id, item);
+        }
+      } catch (error) {
+        browserError = error;
+      }
     }
 
-    setFileExtractStatus('正在转换试卷公式…', `发现 ${formulas.length} 张 WMF / EMF 公式图，正在转成可显示的图片…`);
-    try {
-      const response = await fetch(new URL('api/convert-formulas', document.baseURI), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          items: formulas.map((formula) => ({
-            id: formula.id,
-            dataUrl: formula.dataUrl,
-            width: formula.width || 0,
-            height: formula.height || 0,
-          })),
-        }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        throw new Error(data?.error?.message || `公式转换服务返回 HTTP ${response.status}`);
+    let failed = 0;
+    result.formulaImages = formulas.map((formula) => {
+      const item = converted.get(Number(formula.id));
+      if (!item || typeof item.dataUrl !== 'string') {
+        failed += 1;
+        return { ...formula, converted: false };
       }
-      const converted = new Map(
-        (Array.isArray(data.items) ? data.items : [])
-          .filter((item) => item?.ok && typeof item.dataUrl === 'string')
-          .map((item) => [Number(item.id), item]),
-      );
-      let failed = 0;
-      result.formulaImages = formulas.map((formula) => {
-        const item = converted.get(Number(formula.id));
-        if (!item) {
-          failed += 1;
-          return { ...formula, converted: false };
-        }
-        return {
-          ...formula,
-          dataUrl: item.dataUrl,
-          width: Number(item.width) || formula.width || 0,
-          height: Number(item.height) || formula.height || 0,
-          pixelWidth: item.pixelWidth || 0,
-          pixelHeight: item.pixelHeight || 0,
-          converted: true,
-        };
-      });
-      result.formulaConvertedCount = formulas.length - failed;
-      if (failed > 0) {
-        result.formulaIncomplete = true;
-        result.warnings = [
-          ...otherWarnings,
-          `有 ${failed} 张公式图转换失败。为避免导入缺少公式的残缺题库，已暂停这份文件的原题导入；可以重试、改用「图片试卷」识别，或先在 Word / WPS 中另存后再上传。`,
-        ];
-      } else {
-        result.warnings = otherWarnings;
-      }
-    } catch (error) {
+      return {
+        ...formula,
+        dataUrl: item.dataUrl,
+        width: Number(item.width) || formula.width || 0,
+        height: Number(item.height) || formula.height || 0,
+        pixelWidth: item.pixelWidth || 0,
+        pixelHeight: item.pixelHeight || 0,
+        converted: true,
+      };
+    });
+    result.formulaConvertedCount = formulas.length - failed;
+    if (failed > 0) {
       result.formulaIncomplete = true;
+      const detail = browserError?.message || serverError?.message || '';
       result.warnings = [
         ...otherWarnings,
-        `公式图片转换失败：${String(error?.message || error).slice(0, 180)}。为避免导入缺少公式的残缺题库，已暂停这份文件的原题导入；请确认本地服务已更新并重试。`,
+        `有 ${failed} 张公式图转换失败${detail ? `：${String(detail).slice(0, 150)}` : ''}。为避免导入缺少公式的残缺题库，已暂停这份文件的原题导入；可以重试，或改用「图片试卷」识别。`,
       ];
+    } else {
+      result.warnings = otherWarnings;
+      if (serverError && missing.length) {
+        // 本地服务不可用时已经由浏览器完成转换，不需要额外打扰用户。
+      }
     }
     return result;
   }

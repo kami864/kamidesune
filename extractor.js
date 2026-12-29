@@ -990,7 +990,7 @@
           : []),
         ...(imageRegistry.formulas.length || formulaObjectCount
           ? [
-              `检测到 ${imageRegistry.formulas.length || formulaObjectCount} 张 WMF / EMF 公式图（含公式嵌入对象）。浏览器不能直接显示；本地完整版会尝试把公式转成图片并保留在题目中，静态网页版暂无法导入这类公式试卷。`,
+              `检测到 ${imageRegistry.formulas.length || formulaObjectCount} 张 WMF / EMF 公式图（含公式嵌入对象）。浏览器不能直接显示；题炼会尝试在本地或浏览器内把它们转成图片，再按原位置保留在题目中。`,
             ]
           : []),
       ],
